@@ -39,6 +39,11 @@ Decision: **one GitHub source, several repositories** (option B), because the ag
   Ticket's pull requests, checks and Issue state are read only when the interval its own idle time earns has passed.
 - **A conversation that is gone settles**: a reply GitHub answers 404 or 410 for is dropped instead of retried, and a
   subscribed Thread whose Issue or PR GitHub no longer has is stated once and left out of later sweeps.
+- **Issue status and project moves follow each Issue's own thread**: accepting a Ticket from an Issue states it
+  `In progress` from the Ticket's origin thread, and a merged pull request's Issues move in the repository each channel
+  thread names, with the facts on the pull request's Thread. The project GraphQL query carries that repository as its
+  `owner`/`name` variables, and the status `PATCH` resolves under it. A 404 or 410 settles as a neutral fact instead of a
+  problem.
 
 ## The layer beneath: every read is scoped to one repository
 
@@ -86,6 +91,8 @@ independent view of what it owes.
 | notification reads | `notification.repository.full_name` |
 | Ticket pull requests | the thread ids on the Ticket's `follows` |
 | the Execution environment | the Ticket's originating thread |
+| accept-time Issue status and project move (`acceptedTask`) | the Issue of the Ticket's origin Trigger, through `issueTarget` |
+| merge-time project move and Issue status (`moveToStatus`) | each Issue's channel thread, with the facts on the pull request's thread |
 
 ## Per-Ticket reconciliation: the ladder
 

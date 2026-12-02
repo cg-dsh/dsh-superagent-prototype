@@ -31,6 +31,8 @@ const GithubConfigSchema = GithubAccountsSchema.extend({ pollSeconds: z.number()
   threadSweepSeconds: z.number().int().min(0).max(86_400).default(0),
   failuresBeforeError: z.number().int().min(1).max(20).default(3),
   projectStatus: z.string().trim().max(40).default('test'),
+  /** The project column an accepted Ticket's Issue moves to; its Issue status is always set to In progress. */
+  projectStatusInProgress: z.string().trim().max(40).default('In Progress'),
   observeIssues: z.boolean().default(false), observePulls: z.boolean().default(false), observeComments: z.boolean().default(false),
   observeCi: z.boolean().default(false) }).strict()
 export type GithubConfig = z.infer<typeof GithubConfigSchema>
@@ -65,7 +67,9 @@ export const githubKind: SourceKind<GithubConfig> = {
     { key: 'observeCi', type: 'switch', label: { zh: '接收默认分支的 CI', en: 'Receive the default branch\'s CI' },
       hint: { zh: '打开后，默认分支的 CI 失败和恢复会收到，由策略的接收表决定是否成为候选。', en: 'Failures of the default branch\'s CI, and its recovery, are received, and the Policy\'s admission table decides whether they become candidates.' } },
     { key: 'projectStatus', type: 'text', advanced: true, label: { zh: '合并后移动到的项目状态', en: 'Project column after a merge' },
-      hint: { zh: 'PR 合并后，把它的 Issue 移动到这个名称最接近的项目列；留空则不移动。按项目实际提供的列表选择，不会选择“已完成”“通过”一类的列。', en: 'After a PR merges, move its Issues to the project column whose name best matches this; empty disables it. The column is chosen from what each project offers, and a finished or passed column is never chosen.' } }],
+      hint: { zh: 'PR 合并后，把它的 Issue 移动到这个名称最接近的项目列；留空则不移动。按项目实际提供的列表选择，不会选择“已完成”“通过”一类的列。Issue 状态同时设为 In review。', en: 'After a PR merges, move its Issues to the project column whose name best matches this; empty disables it. The column is chosen from what each project offers, and a finished or passed column is never chosen. The Issue status is also set to In review.' } },
+    { key: 'projectStatusInProgress', type: 'text', advanced: true, label: { zh: '接下任务时移动到的项目状态', en: 'Project column when a task is accepted' },
+      hint: { zh: '从 GitHub Issue 接下工单时，把它的 Issue 移动到这个名称最接近的项目列；留空则不移动。Issue 状态总是设为 In progress。', en: 'When a Ticket is accepted from a GitHub Issue, move it to the project column whose name best matches this; empty disables it. The Issue status is always set to In progress.' } }],
   // What the Source observes across the repository it receives in full; elsewhere, only what addresses the agent.
   scope: ({ meta }, config) => {
     const row = scopeOf(meta)

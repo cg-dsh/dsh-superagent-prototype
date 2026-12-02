@@ -35,6 +35,7 @@ import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
 import { MASTER_CONTEXT_LIMIT, handover } from './handover.ts'
 import { eventNotice, followupNotice } from './notices.ts'
 import { pullEndNotices } from '../sources/github-pull.ts'
+import { acceptedTask } from '../sources/github-status.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { Cleanup } from './cleanup.ts'
@@ -189,6 +190,16 @@ export class Runtime extends Service implements SourceHost {
           if (event.type === 'ticket.ended') this.cleanup.request(event.data.ticketId)
           // A resumed Ticket keeps its workspace, so a cleanup queued for its earlier end is pointless.
           if (event.type === 'ticket.resumed') this.cleanup.forget(event.data.ticketId)
+          // An accepted Ticket that started on a GitHub Issue states that work started: its Issue status and its project
+          // column. The writes are best effort and never fail the accept. A microtask runs them after the synchronous
+          // Engine command has committed, so a rolled-back accept makes no remote change.
+          if (event.type === 'ticket.created' && setup.configured()) {
+            const ticketId = event.data.ticketId
+            void Promise.resolve().then(() => {
+              const created = store.tickets.get(ticketId)
+              return created ? acceptedTask(this.context({ kind: 'github', health: ['github'] }), created) : undefined
+            }).catch((error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) })
+          }
           // Notify the ticket's conversations whenever it ends via a pull request.
           const ended = event.type === 'ticket.ended' ? store.tickets.get(event.data.ticketId) : undefined
           if (ended && setup.configured()) {

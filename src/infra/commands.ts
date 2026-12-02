@@ -119,6 +119,16 @@ export class Commands {
     return schema.parse(await this.gh(['api', this.path(path), ...flags]))
   }
   /**
+   * Runs one GraphQL query. gh addresses the GraphQL API only as the bare `graphql` path, so this call is not prefixed with
+   * a repository; the query carries the repository it reads as its own `owner`/`name` variables.
+   * @throws CliError with GitHub's HTTP status as `code` on failure.
+   */
+  async graphql<T>(schema: z.ZodType<T>, query: string, variables: Record<string, string | number> = {}): Promise<T> {
+    const fields = Object.entries(variables).flatMap(([name, value]) => typeof value === 'number'
+      ? ['-F', name + '=' + value] : ['-f', name + '=' + value])
+    return schema.parse(await this.gh(['api', 'graphql', '-f', 'query=' + query, ...fields]))
+  }
+  /**
    * Calls the GitHub API on a path within the configured repository conditionally: the validator of an earlier read is
    * sent, and an unchanged resource answers HTTP 304, which GitHub does not charge against the rate limit, so the caller
    * keeps the body it read before. It reads one page; `more` says GitHub has a next page of the same list.

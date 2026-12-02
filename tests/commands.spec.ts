@@ -158,6 +158,14 @@ describe('GitHub calls', () => {
     run.mockResolvedValue('raw file')
     expect(await value.api('contents/README.md', '-H', 'Accept: application/vnd.github.raw')).toBe('raw file')
   })
+  it('sends GraphQL to gh\'s bare endpoint, with the repository as query variables, not a prefixed path', async () => {
+    const value = commands()
+    const run = vi.spyOn(value, 'run').mockResolvedValue('{"data":{"ok":true}}')
+    expect(await value.graphql(z.looseObject({ data: z.unknown() }), 'query($owner:String!){$node}', { owner: 'acme/other', n: 12 }))
+      .toEqual({ data: { ok: true } })
+    expect(run).toHaveBeenLastCalledWith('/path/agent-gh', ['api', 'graphql', '-f', 'query=query($owner:String!){$node}',
+      '-f', 'owner=acme/other', '-F', 'n=12'])
+  })
   it('read every page of a list, and skip and count an item that does not validate', async () => {
     const value = commands()
     const run = vi.spyOn(value, 'run').mockResolvedValue('[[{"id":1}],[{"id":2}]]')

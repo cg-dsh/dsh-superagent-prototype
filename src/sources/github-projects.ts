@@ -77,13 +77,12 @@ const split = (repository: string): [string, string] => {
 
 async function itemsOf(commands: Commands, repository: string, issue: number): Promise<z.infer<typeof Item>[]> {
   const [owner, repo] = split(repository)
-  const response = await commands.api(IssueItems, 'graphql', '-f', `query=${ITEMS_QUERY}`,
-    '-f', `owner=${owner}`, '-f', `repo=${repo}`, '-F', `n=${issue}`)
+  const response = await commands.graphql(IssueItems, ITEMS_QUERY, { owner, repo, n: issue })
   return response.data.repository?.issue?.projectItems.nodes ?? []
 }
 
 async function statusFieldOfProject(commands: Commands, project: string): Promise<StatusField | undefined> {
-  const response = await commands.api(ProjectFields, 'graphql', '-f', `query=${FIELDS_QUERY}`, '-f', `project=${project}`)
+  const response = await commands.graphql(ProjectFields, FIELDS_QUERY, { project })
   for (const field of response.data.node?.fields.nodes ?? []) {
     if (field && field.name.toLowerCase().includes('status')) return field
   }
@@ -130,8 +129,7 @@ export async function moveIssuesToStatus(commands: Commands, repository: string,
         lines.push(`#${issue} [${item.project.title}]: already ${option.name}`)
         continue
       }
-      await commands.api(z.unknown(), 'graphql', '-f', `query=${SET_MUTATION}`,
-        '-f', `project=${item.project.id}`, '-f', `item=${item.id}`, '-f', `field=${field.id}`, '-f', `option=${option.id}`)
+      await commands.graphql(z.unknown(), SET_MUTATION, { project: item.project.id, item: item.id, field: field.id, option: option.id })
       lines.push(`#${issue} [${item.project.title}]: ${current ?? 'unset'} -> ${option.name}`)
     }
   }

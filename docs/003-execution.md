@@ -89,6 +89,14 @@ The default instructions allow auto-merge only for a pull request opened for the
 
 Reviews without a body, such as approvals, also arrive as Triggers and can wake an Executor waiting for review. These instructions govern the agent, not GitHub's merge rules. To enforce approvals, require them in branch protection and dismiss stale approvals. Omit the merge CLI or remove the auto-merge paragraph to require manual merging.
 
+## Issue status and the project board
+
+GitHub's Issue status (its planning status) is independent of a Projects (v2) column, and the two lists cannot be synced, so the GitHub Source moves both. Accepting a Ticket from an Issue sets that Issue's status to `In progress` (id 4) and moves its project item to the column the `projectStatusInProgress` setting names (default `In Progress`; empty skips the board move). When a merged pull request's Issues move to the test column of `projectStatus`, their status becomes `In review` (id 8).
+
+The planning statuses are the same in every repository and their ids are stable, so the Source carries them as a constant table instead of reading each repository's list. Every Issue moves in the repository its own thread names, never the primary repository by substitution: the accept write derives its repository from the Ticket's origin thread, and the merge write from each Issue's channel thread, while its facts go on the pull request's Thread.
+
+The accept write starts after the accept commits. Both writes are best effort and never fail the accept or the merge: a result becomes a fact on the Thread. A failure retrying could fix is marked `problem: true`; a 404 or 410 means the Issue or its project item is gone and settles quietly, reading `Merged` for a merged pull request (or `Not found on GitHub` otherwise).
+
 ## How a Ticket ends
 
 - **Ready without a pull request:** a `ready` Report ends the Ticket as completed.

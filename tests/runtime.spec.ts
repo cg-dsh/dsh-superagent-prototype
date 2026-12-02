@@ -25,7 +25,7 @@ import { CliError, Commands } from '../src/infra/commands.ts'
 import { UserError, key, runningAssignment, said, threadKey, waitsForPerson, type Trigger } from '../src/core/index.ts'
 import { feishuTrigger } from '../src/sources/feishu.ts'
 import { feishuChannel } from '../src/sources/feishu-trigger.ts'
-import { commentTrigger, githubChannel } from '../src/sources/github-trigger.ts'
+import { commentTrigger, githubChannel, issueTrigger } from '../src/sources/github-trigger.ts'
 import { IM_WORDS } from '../src/infra/text.ts'
 import { observePull, pullOf } from '../src/sources/github-pull.ts'
 import { credentialHelper, workerGitConfig } from '../src/infra/environment.ts'
@@ -469,6 +469,25 @@ it('treats GitHub comments through the same gate: mentions by members are explic
   const ci = { ...stranger, id: 'ci-1', human: false, text: 'GitHub PR #7 CI: failing', meta: { ci: true } }
   await receive(ci)
   expect(runtime.store.tickets.get(ticket.id)!.inputs).toEqual([expect.objectContaining({ triggerId: 'ci-1' })])
+})
+
+it('states an accepted GitHub Issue in progress and moves its project item when the Ticket is created', async () => {
+  // The accept-time write is remote, so the fake CLI answers the project item read (no item) and the status PATCH.
+  vi.mocked(Commands.prototype.gh).mockImplementation(async args => args[1] === 'graphql'
+    ? { data: { repository: { issue: { projectItems: { nodes: [] } } } } } : {})
+  const issue = { id: 1012, number: 12, title: 'Login fails', body: '@agent-bot please fix the login', state: 'open',
+    created_at: '2026-09-09T00:00:00Z', html_url: 'https://github.com/acme/widgets/issues/12', user: { login: 'alice', type: 'User' } }
+  const trigger = issueTrigger(issue, 'agent-bot', '12')
+  await receive(trigger)
+  const result = await route({ kind: 'accept', trigger_id: trigger.id, title: 'Fix login', worktree_name: 'fix-login',
+    acknowledgement: 'On it: fixing the login.' })
+  expect(runtime.store.tickets.get((result.ticket as { ticket_id: string }).ticket_id)!.channels)
+    .toEqual([expect.objectContaining({ source: 'github', address: expect.objectContaining({ number: '12' }) })])
+  await vi.waitFor(() => expect(vi.mocked(Commands.prototype.gh).mock.calls
+    .some(([args]) => args[1] === 'repos/acme/widgets/issues/12' && args.includes('status=In progress'))).toBe(true))
+  expect(vi.mocked(Commands.prototype.gh).mock.calls
+    .some(([args]) => args[1] === 'graphql' && args.join(' ').includes('projectItems'))).toBe(true)
+  expect(runtime.store.threads.get('github:12')?.meta.facts).toMatchObject({ issueStatus: { value: '#12: In progress' } })
 })
 
 it('relays an allowed sender\'s mention in a new Issue as an explicit candidate from the poll that reads its notification', async () => {

@@ -7,6 +7,7 @@ import type { SourceContext } from './host.ts'
 import { githubPage, SOURCE, UserSchema } from './github-trigger.ts'
 import { githubThreadId, githubThreadKey, pullNumberFromThread, sameRepository, threadRepository } from './github-thread.ts'
 import { moveIssuesToStatus } from './github-projects.ts'
+import { commandsFor, failureMessage, ISSUE_STATUS_IN_REVIEW, issueStatusFact, planningStatus, projectStatusFact, setIssuesStatus, statusTargetGone, type IssueRef } from './github-status.ts'
 import type { GithubConfig } from './github.ts'
 
 /** A pull request as GitHub returns it, exported so a poll can keep its last read and reuse it when GitHub answers 304. */
@@ -32,6 +33,16 @@ export function pullRefsOf(ticket: Pick<Ticket, 'follows'>, primary: string, ope
     const number = pullNumber(item.thread)
     return number === undefined ? [] : [{ repository: threadRepository(item.thread.slice(SOURCE.length + 1), primary), number }]
   })
+}
+/** The Issues a Ticket was asked to fix, each in the repository its channel's thread names. */
+export function issueRefsOf(ticket: Pick<Ticket, 'channels'>, primary: string): IssueRef[] {
+  return (ticket.channels ?? [])
+    .filter(channel => channel.source === SOURCE && !(channel.address.url ?? '').includes('/pull/'))
+    .flatMap(channel => {
+      const number = Number(channel.address.number)
+      if (!Number.isFinite(number) || number <= 0) return []
+      return [{ number, repository: threadRepository(channel.thread.slice(SOURCE.length + 1), primary) }]
+    })
 }
 /** The repository a Ticket's work lives in: the one its GitHub channel names, the primary repository otherwise. */
 export function ticketRepository(ticket: Pick<Ticket, 'channels'>, primary: string): string {
@@ -107,28 +118,59 @@ async function closePull(ctx: SourceContext, pr: Pull): Promise<void> {
   const followers = ctx.tickets.open().filter(ticket => pullThreadsOf(ticket, true).includes(thread))
   if (!followers.length) return
   const at = pr.merged_at ?? pr.closed_at ?? new Date().toISOString()
-  const issues = [...new Set(followers.flatMap(ticket => (ticket.channels ?? [])
-    .filter(channel => channel.source === SOURCE && !(channel.address.url ?? '').includes('/pull/'))
-    .map(channel => Number(channel.address.number))
-    .filter(number => Number.isFinite(number) && number > 0)))]
+  // Each Issue moves in the repository its own thread names, not the one the pull request happened to be read in.
+  const issues = [...new Map(followers.flatMap(ticket => issueRefsOf(ticket, ctx.deployment.repository))
+    .map(issue => [`${issue.repository}#${issue.number}`, issue])).values()]
   ctx.tickets.threadClosed({ source: SOURCE, id: githubThreadId(ctx.repository, pr.number, ctx.deployment.repository) }, pr.merged ? 'merged' : 'closed', at)
   // A merge starts no Executor turn, so the board move is done here rather than by prompt text.
-  if (pr.merged) await moveToStatus(ctx, pr, issues)
+  if (pr.merged) await moveToStatus(ctx, thread, issues)
 }
 
-/** Moves the merged PR's Issues to the configured test column and records the result on the PR's Thread. */
-async function moveToStatus(ctx: SourceContext, pr: Pull, issues: readonly number[]): Promise<void> {
+/**
+ * Moves the merged PR's Issues to the configured test column and their Issue status to "In review", recording each result
+ * on the PR's Thread. `thread` is the PR's own thread, and each Issue moves in the repository its own thread names, so a
+ * Ticket whose Issue lives elsewhere never queries, or writes, the primary repository instead. A 404 or 410 means the
+ * Issue or its project item is gone: the fact reads "Merged" without a problem mark, and only a retryable failure is red.
+ */
+export async function moveToStatus(ctx: SourceContext, thread: string, issues: readonly IssueRef[]): Promise<void> {
   const hint = (ctx.config<GithubConfig>(SOURCE)?.projectStatus ?? '').trim()
   if (!issues.length || !hint) return
-  const fact = (value: string, problem = false): ThreadFact => ({
-    label: { zh: '项目状态', en: 'Project status' }, value, ...problem ? { problem: true as const } : {},
-  })
-  try {
-    const move = await moveIssuesToStatus(ctx.commands, ctx.repository, issues, hint)
-    if (move.lines.length) ctx.threads.describe(githubThreadKey(ctx.repository, pr.number, ctx.deployment.repository), { facts: { projectStatus: fact(move.lines.join('; '), !move.ok) } })
-  } catch (error) {
-    ctx.threads.describe(githubThreadKey(ctx.repository, pr.number, ctx.deployment.repository), { facts: { projectStatus: fact(`failed: ${error instanceof Error ? error.message : String(error)}`, true) } })
+  const byRepository = new Map<string, number[]>()
+  for (const issue of issues) byRepository.set(issue.repository, [...byRepository.get(issue.repository) ?? [], issue.number])
+  const lines: string[] = []
+  let gone = false
+  let failed: string | undefined
+  for (const [repository, numbers] of byRepository) {
+    try {
+      const move = await moveIssuesToStatus(commandsFor(ctx, repository), repository, numbers, hint)
+      lines.push(...move.lines)
+      if (!move.ok) failed ??= move.lines.join('; ')
+    } catch (error) {
+      if (statusTargetGone(error)) gone = true
+      else failed ??= failureMessage(error)
+    }
   }
+  if (failed) ctx.threads.describe(thread, { facts: { projectStatus: projectStatusFact(`failed: ${failed}`, true) } })
+  else if (gone) ctx.threads.describe(thread, { facts: { projectStatus: projectStatusFact('Merged') } })
+  else if (lines.length) ctx.threads.describe(thread, { facts: { projectStatus: projectStatusFact(lines.join('; ')) } })
+  // A board move that failed must not keep the Issue status back: the two are independent lists.
+  const writtenLines: string[] = []
+  let wroteGone = false
+  let wroteFailed = false
+  for (const [repository, numbers] of byRepository) {
+    try {
+      const written = await setIssuesStatus(commandsFor(ctx, repository), numbers, planningStatus(ISSUE_STATUS_IN_REVIEW))
+      writtenLines.push(...written.lines)
+      wroteGone ||= written.gone
+      wroteFailed ||= written.failed
+    } catch (error) {
+      if (statusTargetGone(error)) wroteGone = true
+      else { wroteFailed = true; writtenLines.push(failureMessage(error)) }
+    }
+  }
+  if (wroteFailed) ctx.threads.describe(thread, { facts: { issueStatus: issueStatusFact(`failed: ${writtenLines.join('; ')}`, true) } })
+  else if (wroteGone) ctx.threads.describe(thread, { facts: { issueStatus: issueStatusFact('Merged') } })
+  else if (writtenLines.length) ctx.threads.describe(thread, { facts: { issueStatus: issueStatusFact(writtenLines.join('; ')) } })
 }
 /**
  * Builds idempotent outbound notices for IM conversations when a ticket ends with its PR (selecting the last-closed PR it
