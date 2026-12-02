@@ -97,6 +97,8 @@ The planning statuses are the same in every repository and their ids are stable,
 
 The accept write starts after the accept commits. Both writes are best effort and never fail the accept or the merge: a result becomes a fact on the Thread. A failure retrying could fix is marked `problem: true`; a 404 or 410 means the Issue or its project item is gone and settles quietly, reading `Merged` for a merged pull request (or `Not found on GitHub` otherwise).
 
+An earlier build addressed GraphQL at the wrong path, so every project move failed and left `failed: … Not Found (HTTP 404)` project-status facts on Threads. A one-time repair clears exactly those facts when the state directory first opens this version, guarded by a durable KV marker so it runs once; real failures and successful values stay, and a Thread without the fact simply shows no project status until the next move writes one.
+
 ## How a Ticket ends
 
 - **Ready without a pull request:** a `ready` Report ends the Ticket as completed.

@@ -70,6 +70,8 @@ export const KV = {
       (repository, primary) => repository.trim().toLowerCase() === primary.trim().toLowerCase() ? '' : `:${repository}`) },
   /** One record per Ticket whose cleanup command ran, so it never runs twice. */
   cleanup: family<string, [ticketId: string]>('cleanup:'),
+  /** One-time data repairs run when the Store opens: the version each already ran at, so a later open does not repeat it. */
+  maintenance: { staleStatusFacts: record<number>('maintenance-stale-status-facts') },
   /**
    * Feishu Source: known chats (`true` for direct messages); per-chat history cursor and active topics mapped from topic ID
    * to last-seen timestamp; and per-polled-thread seen message IDs and initialization flag.

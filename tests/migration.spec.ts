@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { SCHEMA_VERSION, Store } from '../src/app/store.ts'
 import { KV } from '../src/kv.ts'
-import { basisOf, reasonsOf, withoutCopies } from '../src/app/migration.ts'
+import { STATUS_FACTS_REPAIR, basisOf, clearStaleStatusFacts, reasonsOf, withoutCopies } from '../src/app/migration.ts'
 import { Prompts, composePrompt, defaultPrompts } from '../src/app/prompts.ts'
 import { masterPrompt } from '../src/app/context.ts'
 
@@ -536,4 +536,45 @@ it('delivers the candidate of an Eval in progress at the upgrade again, so its d
   const effects = store.db.prepare("SELECT key, value FROM effect WHERE kind = 'assessment'").all().map(row => [row.key, JSON.parse(String(row.value))])
   expect(effects).toEqual([['e9', { triggerId: 'issue-9' }]])
   store.close()
+})
+
+it('removes a project-status fact left by the broken GraphQL path once, and leaves real results and failures alone', () => {
+  const path = join(directory, 'db.sqlite')
+  // A state directory from before this repair: its first Store open sets the marker, which is removed so the test can seed
+  // the facts that build left behind.
+  new Store(path).close()
+  const thread = (key: string, facts?: Record<string, unknown>) => ({ key, ref: { source: 'github', id: key.slice('github:'.length) },
+    createdAt: '', subscriptions: [], correlated: [], pending: [], meta: facts ? { facts } : {} })
+  const fact = (value: string, problem = false) => ({ label: { zh: '项目状态', en: 'Project status' }, value, ...problem ? { problem: true } : {} })
+  const stale = fact('failed: gh: Not Found (HTTP 404)', true)
+  const serverError = fact('failed: gh: Server Error (HTTP 500)', true)
+  const moved = fact('#12 [Roadmap]: Backlog -> Testing/Waiting for test')
+  const db = new DatabaseSync(path)
+  db.prepare('DELETE FROM kv WHERE key = ?').run(KV.maintenance.staleStatusFacts)
+  const status = fact('#12: In review')
+  for (const row of [thread('github:1', { projectStatus: stale, issueStatus: status }), thread('github:2', { projectStatus: serverError }),
+    thread('github:3', { projectStatus: moved }), thread('github:4')]) {
+    db.prepare('INSERT INTO thread VALUES (?,?)').run(row.key, JSON.stringify(row))
+  }
+  db.close()
+
+  const store = new Store(path)
+  expect(store.threads.get('github:1')!.meta.facts).toEqual({ issueStatus: status })
+  expect(store.threads.get('github:2')!.meta.facts).toEqual({ projectStatus: serverError })
+  expect(store.threads.get('github:3')!.meta.facts).toEqual({ projectStatus: moved })
+  expect(store.threads.get('github:4')!.meta.facts).toBeUndefined()
+  expect(store.get(KV.maintenance.staleStatusFacts)).toBe(STATUS_FACTS_REPAIR)
+  store.close()
+
+  // The marker is durable: a later open does not walk the Threads again, even if the stale fact is back.
+  const after = new DatabaseSync(path)
+  after.prepare('UPDATE thread SET value = ? WHERE key = ?').run(JSON.stringify(thread('github:1', { projectStatus: stale })), 'github:1')
+  after.close()
+  const again = new Store(path)
+  expect(again.threads.get('github:1')!.meta.facts).toEqual({ projectStatus: stale })
+  again.close()
+  const opened = new Store(path)
+  clearStaleStatusFacts(opened)
+  expect(opened.threads.get('github:1')!.meta.facts).toEqual({ projectStatus: stale })
+  opened.close()
 })

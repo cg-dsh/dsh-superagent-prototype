@@ -1,6 +1,7 @@
 /**
  * Migrates a schema 10 database to schema 11 in a single transaction so runtime readers never convert legacy shapes.
  * Databases older than schema 10 are rejected: this version cannot migrate them.
+ * Also holds the schema-independent one-time repairs, each guarded by a KV marker so a state directory runs it once.
  */
 import { basename } from 'node:path'
 import { z } from 'zod'
@@ -27,6 +28,35 @@ export const tooOld = (version: number): string =>
 type Stored = Record<string, unknown>
 const isObject = (value: unknown): value is Stored => !!value && typeof value === 'object' && !Array.isArray(value)
 const text = (value: unknown): string | undefined => typeof value === 'string' && value ? value : undefined
+
+/**
+ * The version of the stale-status repair. Bump it when the repair must run again on state directories that already ran
+ * an earlier version.
+ */
+export const STATUS_FACTS_REPAIR = 1
+
+/** True for the exact project-status failure the broken GraphQL path left: `failed: … Not Found …` or `… HTTP 404 …`. */
+const staleStatusFailure = (value: unknown): value is string =>
+  typeof value === 'string' && value.startsWith('failed:') && /Not Found|HTTP 404/.test(value)
+/**
+ * Removes the `projectStatus` fact an earlier build left when its project move failed. That build addressed GraphQL at
+ * `repos/<owner>/<repo>/graphql`, which GitHub answers 404 for every move, so the fact reports a failure that the move
+ * never really attempted; removing it is more honest than rewriting it to a result. Only that exact shape is removed: a
+ * `projectStatus` fact whose value starts with `failed:` and names `Not Found` or `HTTP 404`. A successful value, another
+ * failure (5xx, auth), and a Thread without the fact are left untouched. The KV marker makes this a single walk per state
+ * directory, and it is set even when nothing matched.
+ */
+export function clearStaleStatusFacts(store: Store): void {
+  if (store.get(KV.maintenance.staleStatusFacts) === STATUS_FACTS_REPAIR) return
+  for (const thread of store.threads.list()) {
+    const facts = isObject(thread.meta.facts) ? thread.meta.facts : undefined
+    const fact = facts?.projectStatus
+    if (!isObject(fact) || !staleStatusFailure(fact.value)) continue
+    const { projectStatus: _stale, ...rest } = facts!
+    store.threads.save({ ...thread, meta: { ...thread.meta, facts: rest } })
+  }
+  store.set(KV.maintenance.staleStatusFacts, STATUS_FACTS_REPAIR)
+}
 
 /** Runs one migration step, prefixing any thrown error with the name of the record that failed. */
 function step<T>(record: string, work: () => T): T {
