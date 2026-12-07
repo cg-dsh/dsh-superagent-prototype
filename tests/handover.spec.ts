@@ -67,3 +67,11 @@ describe('the orchestrator handover', () => {
     expect(text).toContain(`${RECENT_DAYS} days`)
   })
 })
+
+it('says which rotation rule replaced the session, and keeps the hard-limit wording for the limit', () => {
+  const idle = handover({ tickets: [], decisions: [], at: '2026-11-17T00:00:00.000Z', rotation: { rule: 'idle', size: 81_000 } })
+  expect(idle).toContain('while idle at 81,000 tokens')
+  expect(idle).toContain('cheaper context tier')
+  const limit = handover({ tickets: [], decisions: [], at: '2026-11-17T00:00:00.000Z', rotation: { rule: 'limit', size: 300_001 } })
+  expect(limit).toContain('once its prompt passed 300,000 tokens')
+})

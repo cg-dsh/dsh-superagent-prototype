@@ -12,7 +12,7 @@ import { jobRegistry } from './fixtures/host.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
 import { mandateInstructions } from '../src/executor/dsh.ts'
 import { masterPrompt } from '../src/app/context.ts'
-import { MASTER_CONTEXT_LIMIT } from '../src/app/handover.ts'
+import { MASTER_CONTEXT_LIMIT, MASTER_IDLE_MIN_TOKENS } from '../src/app/handover.ts'
 import { reference, testMachine } from './fixtures/deployment.ts'
 import type { Machine } from '../src/deployment.ts'
 import { SCHEMA_VERSION, Store } from '../src/app/store.ts'
@@ -1813,6 +1813,35 @@ it('keeps the Policy the main Session judges by in its prompt, after admission a
   await runtime.settings.save('policy', { ...saved.policy, rules: rules.map(rule => ({ ...rule, enabled: false })) }, runtime.store.blockRevision('policy'), 'panel')
   expect(policy()).toContain('No rule is enabled: a proactive candidate can only be ignored.')
   expect(policy()).toContain('The accept mode and the rules decide proactive candidates only')
+})
+
+it('reloads a cold idle session at the cheap-tier floor, but never twice in one pause or while the session is warm', async () => {
+  const headroom = () => (runtime as unknown as { masterHeadroom(): Promise<void> }).masterHeadroom()
+  const usage = vi.spyOn(runtime.sessions, 'promptUsage')
+  let appended = 100
+  const replace = vi.spyOn(runtime.sessions, 'replaceMasterHistory').mockImplementation(async () => appended++)
+  const at = Date.now()
+  // Two hours idle but below the cheap-tier floor: the handover would cost more than it saves and drop nuance for nothing.
+  usage.mockResolvedValue({ size: MASTER_IDLE_MIN_TOKENS - 1, seq: 5, at: at - 2 * 3_600_000 })
+  await headroom()
+  expect(replace).not.toHaveBeenCalled()
+  // Thirty-one minutes idle at exactly the floor: the cache is cold and the prompt stays in the cheap tier.
+  usage.mockResolvedValue({ size: MASTER_IDLE_MIN_TOKENS, seq: 6, at: at - 31 * 60_000 })
+  await headroom()
+  expect(replace).toHaveBeenCalledTimes(1)
+  expect(runtime.health.runtime).toMatchObject({ state: 'ready', detail: expect.stringContaining('(idle 31 min)') })
+  // The next delivery in the same pause has the same usage sample: no second handover.
+  await headroom()
+  expect(replace).toHaveBeenCalledTimes(1)
+  // A warm session at 250k is expensive but neither rule applies: it is below the hard limit.
+  usage.mockResolvedValue({ size: 250_000, seq: 102, at: Date.now() - 60_000 })
+  await headroom()
+  expect(replace).toHaveBeenCalledTimes(1)
+  // The hard limit rotates whatever the idle time.
+  usage.mockResolvedValue({ size: MASTER_CONTEXT_LIMIT, seq: 103, at: Date.now() - 60_000 })
+  await headroom()
+  expect(replace).toHaveBeenCalledTimes(2)
+  expect(runtime.health.runtime).toMatchObject({ state: 'ready', detail: expect.stringContaining('(context limit)') })
 })
 
 it('replaces the orchestrator history once per request, not once per delivery', async () => {

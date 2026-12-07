@@ -8,8 +8,18 @@
 import { ticketCard } from './cards.ts'
 import type { Decision, Ticket } from '../core/index.ts'
 
-/** The prompt size above which the orchestrator session is replaced before its next delivery. */
+/** The prompt size above which the orchestrator session is replaced before its next delivery, however recently it ran. */
 export const MASTER_CONTEXT_LIMIT = 300_000
+/**
+ * How long the orchestrator must have been idle before a cold replacement is considered. Thirty minutes is long enough
+ * that the prompt cache is certainly cold, so the next request would pay full price anyway.
+ */
+export const MASTER_IDLE_RELOAD_MS = 30 * 60_000
+/**
+ * The measured context below which a cold replacement is not worth it. Staying under about 100k keeps requests in the
+ * provider's cheaper tier, while a smaller handover costs more than it saves and throws away conversational nuance.
+ */
+export const MASTER_IDLE_MIN_TOKENS = 80_000
 /** How far back the recent window reaches, before its floor is applied. */
 export const RECENT_DAYS = 7
 /** The least a handover carries, so a quiet week does not produce an empty handover. */
@@ -22,6 +32,8 @@ export interface HandoverSource {
   verdict?: string
   /** When the replaced session was retired. */
   at: string
+  /** Which rule replaced it, and the measured size: the hard context limit, or a cold idle session kept in the cheap tier. */
+  rotation?: { rule: 'limit' | 'idle'; size: number }
 }
 
 /** One line per thread that saw decisions in the window: how many, and how the last one went. */
@@ -53,7 +65,9 @@ export function handover(source: HandoverSource): string {
   const lines = [
     '# Handover from the previous orchestrator session',
     '',
-    `It was replaced at ${source.at} once its prompt passed ${MASTER_CONTEXT_LIMIT.toLocaleString('en')} tokens.`,
+    source.rotation?.rule === 'idle'
+      ? `It was replaced at ${source.at} while idle at ${source.rotation.size.toLocaleString('en')} tokens, to keep its prompt in the cheaper context tier.`
+      : `It was replaced at ${source.at} once its prompt passed ${MASTER_CONTEXT_LIMIT.toLocaleString('en')} tokens.`,
     'Nothing was lost: the Tickets below are current, and the previous session stays readable on disk.',
     '',
     `## Open tickets (${open.length})`,

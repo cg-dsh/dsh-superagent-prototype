@@ -177,6 +177,10 @@ git -C "$clone" worktree add -B "agent/$DSH_SUPERAGENT_NAME" "$DSH_SUPERAGENT_DI
 `worktree add` creates `$DSH_SUPERAGENT_DIR` last, so a failed prepare never leaves a directory that the executor would
 mistake for a prepared workspace.
 
+## Orchestrator context
+
+The orchestrator's history is replaced at the delivery gate by one of two rules, at most once per model request: the hard limit at 300,000 measured tokens, and a cold idle session — idle 30 minutes since its last request and measuring at least 80,000 tokens — because the prompt cache is cold anyway and staying under about 100k keeps later requests in the cheaper context tier. Below 80k a handover would cost more than it saves. [007 Architecture](007-architecture.md) has the exact constants and the usage-seq comparison that prevents a second replacement in one pause.
+
 ## Verification
 
 Add `Catglobe/SlackIntegration` to the list and check, in order: setup accepts it (access probed), a mention there

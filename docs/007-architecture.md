@@ -34,7 +34,7 @@ Startup registers management routes and runs Setup. After setup resolves, it ins
 
 Shutdown cancels turns, waits for passes, effects and agents, restores the process environment, closes the Store and releases the lock. Source plugins inject Runtime as the `orchestrator` service through the narrow `SourceHost` interface.
 
-Runtime also replaces the orchestrator's visible history, in the same session, before a delivery once its last measured prompt passes `MASTER_CONTEXT_LIMIT`. It rotates **once per model request, not once per delivery**: each replacement is remembered by the seq of its own event, and a delivery rotates only when the latest usage sample is newer than that replacement, so a burst of deliveries before the model's next request yields one handover. A refused replacement leaves the history intact, records no replacement for the gate, and the next delivery retries; the `runtime` health entry says why.
+Runtime also replaces the orchestrator's visible history, in the same session, before a delivery, by one of two rules. The **hard limit** fires once the last measured prompt passes `MASTER_CONTEXT_LIMIT` (300,000), the fallback for a session that never goes idle. The **cold idle** rule fires when the session has been idle at least `MASTER_IDLE_RELOAD_MS` (30 minutes) since its last request — measured from the `time` of the usage event it read — and the prompt measures at least `MASTER_IDLE_MIN_TOKENS` (80,000): the prompt cache is cold anyway, so the next request would pay full price, and staying under about 100k keeps later requests in the provider's discounted context tier. Below 80k the handover would cost more than it saves and would throw away conversational nuance for nothing. Whichever fires, it rotates **once per model request, not once per delivery**: each replacement is remembered by the seq of its own event, and a delivery rotates only when the latest usage sample is newer than that replacement, so a burst of deliveries before the model's next request yields one handover and a replacement cannot rotate again in the same idle pause. A refused replacement leaves the history intact, records no replacement for the gate, and the next delivery retries; the `runtime` health entry and the handover name the rule and the size (`… (context limit)` or `… (idle 31 min)`).
 
 | Part | Module | Does |
 | --- | --- | --- |
@@ -236,7 +236,7 @@ Validation inherits an omitted base from the saved override, drops removed parts
 
 `Sessions` (`src/app/sessions.ts`) manages DeepSeek Harness Sessions for both roles. `ensure` creates a Session with its role's model. `install` follows agent events and registers prompts, skills and tools for managed Sessions.
 
-`prompt` delivers once per request id, and is where the orchestrator's headroom is checked before anything reaches it. `promptUsage` returns the last request's prompt size with the seq of its usage event, and `replaceMasterHistory` returns the seq of the replacement event it appended; Runtime compares the two so a replacement does not cause another on the following delivery. `relay` and `notify` enqueue main-Session messages handled by the `relay` and `notice` effects. `src/app/notices.ts` defines their content; `delivery` checks whether a message arrived.
+`prompt` delivers once per request id, and is where the orchestrator's headroom is checked before anything reaches it. `promptUsage` returns the last request's prompt size with the seq and `time` of its usage event, and `replaceMasterHistory` returns the seq of the replacement event it appended; Runtime compares the seqs so a replacement does not cause another on the following delivery, and measures idle from the time. `relay` and `notify` enqueue main-Session messages handled by the `relay` and `notice` effects. `src/app/notices.ts` defines their content; `delivery` checks whether a message arrived.
 
 Each model request binds the Session to the current prompt revision. The revisions it used are stored durably: `promptVersion` identifies the active one and `mayRead` restricts which versions a worker can inspect. Registrations are tracked in one map per agent.
 
@@ -315,7 +315,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/core/ids.ts` | `key`: ids derived from their inputs, equal for equal inputs |
 | `src/core/memory.ts` | `MemoryRepositories`: the Store's repositories in memory, in the Store's order and with its nested rollback, for domain tests |
 | `src/core/index.ts` | The core's exports |
-| `src/app/runtime.ts` | The Runtime, the composition root, with its start and stop |
+| `src/app/runtime.ts` | The Runtime, the composition root, with its start and stop, and the orchestrator-history rotation: the hard 300,000-token limit, or a cold session idle 30 minutes above 80,000 tokens, at most once per model request |
 | `src/app/setup.ts` | Setup, and `setupChanged`, whether a save changes a field setup reads |
 | `src/app/passes.ts` | Passes, the pass scheduler |
 | `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
@@ -369,7 +369,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/github-trigger.ts` | GitHub comments, reviews, Issue bodies and CI changes as Triggers, addressed by thread id so another repository's threads are qualified, and GitHub addresses |
 | `src/sources/github-pull.ts` | The pull request rules: which pull requests a Ticket follows (`claimPull`, `observePull`), each in its own repository's thread, the closes it reports to the Engine, `moveToStatus`, which moves each merged PR's Issues in the repository its own channel names and states them In review, and `pullEndNotices`, the chat notice of a Ticket that ended merged or closed |
 | `src/app/cleanup.ts` | The cleanup command a Ticket's end runs once, so finished workspaces do not accumulate |
-| `src/app/handover.ts` | The deterministic state a replacement orchestrator session starts from |
+| `src/app/handover.ts` | The deterministic state a replacement orchestrator session starts from, its rotation thresholds, and the rule that replaced it |
 | `src/sources/github-projects.ts` | GitHub Projects (v2) after a merge: the column a merged PR's Issues move to, chosen from each project's own status options; its GraphQL reads go through gh's bare `graphql` endpoint with the Issue's own repository as `owner`/`name` variables |
 | `src/sources/github-thread.ts` | How a GitHub thread is named across repositories, keeping the primary repository's ids bare |
 | `src/sources/github-status.ts` | GitHub's first-class Issue status: the constant planning-status table (Backlog 2, Todo 3, In progress 4, In review 8, Done 5, Not planned 6, Duplicate 7), the accept-time `acceptedTask` the Runtime calls, the merge-time write, per-repository command scoping, and the facts that mark only a retryable failure as a problem (a 404 or 410 settles as Merged) |

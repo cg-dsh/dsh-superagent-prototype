@@ -32,7 +32,7 @@ import { Prompts } from './prompts.ts'
 import { registerHttp, type HttpHost } from './http.ts'
 import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
-import { MASTER_CONTEXT_LIMIT, handover } from './handover.ts'
+import { MASTER_CONTEXT_LIMIT, MASTER_IDLE_MIN_TOKENS, MASTER_IDLE_RELOAD_MS, handover } from './handover.ts'
 import { eventNotice, followupNotice } from './notices.ts'
 import { pullEndNotices } from '../sources/github-pull.ts'
 import { acceptedTask } from '../sources/github-status.ts'
@@ -75,7 +75,9 @@ export class Runtime extends Service implements SourceHost {
   readonly passes: Passes
   private readonly cleanup: Cleanup
   /**
-   * Replaces the orchestrator's history when its prompt has grown past the limit, before anything is delivered to it.
+   * Replaces the orchestrator's history before anything is delivered to it, by one of two rules: its prompt has grown past
+   * the hard limit, or it has been idle long enough that the prompt cache is cold and staying under the cheap-tier floor is
+   * worth the handover. Both share this one gate.
    *
    * A router's state is the Ticket map and its recent decisions, which the handover rebuilds from the store; a model summary
    * would cost a large call and could lose a Ticket. The session keeps its id and log, so the thread continues.
@@ -83,30 +85,37 @@ export class Runtime extends Service implements SourceHost {
   private async masterHeadroom(): Promise<void> {
     if (this.closing() || this.rotating) return
     const usage = await this.sessions.promptUsage(this.masterId)
-    if (usage.size < MASTER_CONTEXT_LIMIT) return
+    // The idle time is measured from the usage event of the last request. A cold replacement trades a handover, which costs
+    // a cheap call anyway, for keeping every later request under the provider's discounted context tier.
+    const idle = usage.at === undefined ? undefined : Date.now() - usage.at
+    const limit = usage.size >= MASTER_CONTEXT_LIMIT
+    const cold = usage.size >= MASTER_IDLE_MIN_TOKENS && idle !== undefined && idle >= MASTER_IDLE_RELOAD_MS
+    if (!limit && !cold) return
     // A replacement appends its own event but produces no usage sample: until the model is called again, the latest sample
     // is still the pre-replacement one. Rotating only on a sample newer than the last replacement keeps a burst of
-    // deliveries to one handover, while a request that still measures past the limit rotates again.
+    // deliveries to one handover, and keeps a rotation from rotating again in the same idle pause.
     const replaced = this.replacedAt.get(this.masterId)
     if (usage.seq === undefined || (replaced !== undefined && usage.seq <= replaced)) return
     this.rotating = true
     try {
-      await this.rotateMaster(usage.size)
+      // The hard limit wins when both rules apply: it says the session could not wait for the idle window.
+      await this.rotateMaster(usage.size, limit ? { rule: 'limit' } : { rule: 'idle', idle: idle ?? 0 })
     } finally {
       this.rotating = false
     }
   }
 
-  private async rotateMaster(size: number): Promise<void> {
+  private async rotateMaster(size: number, rotation: { rule: 'limit' | 'idle'; idle?: number }): Promise<void> {
     const masterId = this.masterId
     const at = new Date().toISOString()
     const text = handover({ tickets: this.store.tickets.list(), decisions: this.store.decisions.list(),
-      verdict: await this.sessions.lastText(masterId), at })
+      verdict: await this.sessions.lastText(masterId), at, rotation: { rule: rotation.rule, size } })
     try {
       const seq = await this.sessions.replaceMasterHistory(text)
       if (seq === undefined) return
       this.replacedAt.set(masterId, seq)
-      this.runtimeHealth.set({ state: 'ready', detail: `orchestrator history replaced at ${size.toLocaleString('en')} tokens`, at })
+      const why = rotation.rule === 'limit' ? 'context limit' : `idle ${Math.floor((rotation.idle ?? 0) / 60_000)} min`
+      this.runtimeHealth.set({ state: 'ready', detail: `orchestrator history replaced at ${size.toLocaleString('en')} tokens (${why})`, at })
     } catch (error) {
       // A refused replacement leaves the history intact; the delivery proceeds rather than failing.
       this.runtimeHealth.set({ state: 'error', detail: `orchestrator history replacement refused: ${String(error).slice(0, 200)}`, at })

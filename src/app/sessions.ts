@@ -205,16 +205,19 @@ export class Sessions {
 
   /**
    * The size of the prompt a session's last request sent — uncached input plus what the provider served from cache — with
-   * the seq of the usage event it came from. The seq says whether the sample is newer than a history replacement, whose
-   * own event shifts it: a replacement produces no usage sample until the model is called again.
+   * the seq and `time` of the usage event it came from. The seq says whether the sample is newer than a history
+   * replacement, whose own event shifts it, and the time measures how long the session has been idle since its last request.
    */
-  async promptUsage(sessionId: string): Promise<{ size: number; seq?: number }> {
+  async promptUsage(sessionId: string): Promise<{ size: number; seq?: number; at?: number }> {
     const resolved = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
     if ('error' in resolved) return { size: 0 }
     const events = resolved.agent.session.snapshotEvents()
     for (let index = events.length - 1; index >= 0; index -= 1) {
       const usage = (events[index]!.data as { usage?: { inputTokens?: number; cacheReadTokens?: number } }).usage
-      if (usage?.inputTokens !== undefined) return { size: usage.inputTokens + (usage.cacheReadTokens ?? 0), seq: events[index]!.seq }
+      if (usage?.inputTokens !== undefined) {
+        const event = events[index]!
+        return { size: usage.inputTokens + (usage.cacheReadTokens ?? 0), seq: event.seq, at: event.time }
+      }
     }
     return { size: 0 }
   }
