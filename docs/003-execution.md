@@ -10,13 +10,15 @@ Each open Ticket has one stage, determined by what it is waiting for. Read the t
 | --- | --- | --- |
 | person / delivery | Delivering an Input to the Executor Session failed; it is retried after 2 seconds, then after a delay that doubles up to a minute, and a success, a new Assignment or the Ticket's end clears it | Input undelivered |
 | person / answer | It has an Attention | Awaiting answer |
-| person / review | The latest Report is `ready`, or the Ticket opened a Thread such as its pull request that is still open | Awaiting review |
+| working / queued | No Assignment, or a pending one, even when an earlier Report was `ready`: it waits for an executor slot, not a person | Queued |
+| person / review | The latest Report is `ready`; or the latest Report is `waiting` or the Assignment ended, and the Ticket opened a Thread such as its pull request that is still open | Awaiting review |
 | person / blocked, failed | The latest Report is `blocked` or `failed`, and no person's message reached the Ticket since | Blocked · Failed |
-| working / queued | No Assignment, or a pending one | Queued |
 | idle | The latest Report is `waiting` or the Assignment ended, and the Ticket opened no Thread that is still open | Waiting for a Trigger |
 | working | Everything else | Working |
 
-A `person` stage means the Ticket cannot continue without human input. A new human message releases a `blocked` or `failed` Ticket to its Executor, so it moves to the next matching stage, usually `working`.
+A `person` stage means the Ticket cannot continue without human input. A new human message releases a `blocked` or `failed` Ticket to its Executor, so it moves to the next matching stage, usually `working`. A pending Assignment is queued for an executor slot even when an earlier Report was `ready`; only a failed delivery or an open question above it still needs a person.
+
+The panel renders the first matching row as its card label, except that a Ticket holding a worker slot always reads **Working** and sits under that filter, and a queued Ticket reads **Queued** with a hint that it waits for a free executor slot. The panel's **Pending** filter therefore contains only `person` stages.
 
 An `idle` Ticket has finished its turn without an outstanding question. A Trigger on a subscribed Thread can continue it.
 

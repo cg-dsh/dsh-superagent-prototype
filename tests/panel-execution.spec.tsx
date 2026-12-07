@@ -40,37 +40,39 @@ it('lists Tickets under Execution by who they wait on, with the Executor state a
   expect(server.settings).toMatchObject({ paused: true, executor: { maxWorkers: 4 } })
 })
 
-it('shows the slots turns run in, and names finishing and starting work only when it exists', async () => {
+it('counts every slot in use as Executing, whatever mix of turns, settling work and reservations it is', async () => {
   server.slots = { executing: 1, finishing: 1, starting: 1 }
   await mount()
   await click(zh['tab.execution'])
-  expect(all('.dt-status-line .dt-lv').map(item => item.textContent)).toEqual([
-    `${zh.executingLabel} 1 / 3 · ${zh.executorFinishing.replace('{count}', '1')} · ${zh.executorStarting.replace('{count}', '1')}`, `${zh.queuedLabel} 0`])
-  // A zero finishing or starting count takes no space.
-  server.slots = { executing: 1, finishing: 0, starting: 0 }
-  await remount()
-  expect(all('.dt-status-line .dt-lv')[0]?.textContent).toBe(`${zh.executingLabel} 1 / 3`)
+  // `running` is the slots in use (executing + finishing); the reserved start is not counted, and nothing names "finishing".
+  expect(all('.dt-status-line .dt-lv').map(item => item.textContent)).toEqual([`${zh.executingLabel} 2 / 3`, `${zh.queuedLabel} 0`])
+  expect(text()).not.toContain('收尾')
+  expect(text()).not.toContain('启动')
 })
 
-it('reads a Ticket holding a worker slot as working, groups it there, and returns it to waiting when the slot is released', async () => {
+it('reads a slot holder and a queued Ticket as Working, groups both under working, and returns a released slot to Pending', async () => {
   const review = (id: string, title: string) => ticketSummary({ id, title, threads: [] }, { stage: 'person', action: 'review' })
-  server.tickets.open = [review('t5', '正在收尾的工单'), review('t6', '真正待验收的工单')]
+  const queued = (id: string, title: string) => ticketSummary({ id, title, threads: [] }, { stage: 'working', action: 'queued' })
+  server.tickets.open = [review('t5', '正在收尾的工单'), review('t6', '真正待验收的工单'), queued('t7', '等待槽位的工单')]
   server.holders = ['t5']
   at({ page: 'execution' })
   await mount()
   const stages = () => all('.dt-list .dt-ticket .dt-stage')
-  expect(stages().map(stage => stage.textContent)).toEqual([zh['stage.workingFinishing'], zh['stage.review']])
-  expect(stages()[0]?.getAttribute('title')).toBe(zh['stage.workingFinishingHint'])
-  // Grouping follows the label: the working filter lists the slot holder, the person filter only the real wait.
+  expect(stages().map(stage => stage.textContent)).toEqual([zh['stage.working'], zh['stage.review'], zh['stage.queued']])
+  // A queued Ticket says why it waits, on hover.
+  expect(stages()[2]?.getAttribute('title')).toBe(zh['stage.queuedHint'])
+  // Grouping follows the label, by the filter id: working holds the slot holder and the queued Ticket; person only the wait.
   await click(zh['ticketFilter.working'])
-  expect(all('.dt-list .dt-ticket .dt-open').map(open => open.textContent)).toEqual(['正在收尾的工单'])
+  expect(server.requests.some(request => request.path === 'tickets?state=working&limit=20')).toBe(true)
+  expect(all('.dt-list .dt-ticket .dt-open').map(open => open.textContent)).toEqual(['正在收尾的工单', '等待槽位的工单'])
   await click(zh['ticketFilter.person'])
+  expect(server.requests.some(request => request.path === 'tickets?state=person&limit=20')).toBe(true)
   expect(all('.dt-list .dt-ticket .dt-open').map(open => open.textContent)).toEqual(['真正待验收的工单'])
   // Released, it goes back to waiting for a person on the next read.
   server.holders = []
   at({ page: 'execution' })
   await remount()
-  expect(stages().map(stage => stage.textContent)).toEqual([zh['stage.review'], zh['stage.review']])
+  expect(stages().map(stage => stage.textContent)).toEqual([zh['stage.review'], zh['stage.review'], zh['stage.queued']])
 })
 
 it('stops an open Ticket from its page after confirmation', async () => {

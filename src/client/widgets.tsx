@@ -105,15 +105,6 @@ export function StageMark({ state, icon, label, title }: { state: DotState; icon
   return <span className="dt-stage" data-state={state} title={title}>{state === 'ongoing' ? <StateDot state="ongoing" /> : <Icon name={icon}
     size={14} />}{label}</span>
 }
-/** Worker-slot counts: turns running against the limit, with finishing and starting shown only when they exist. */
-export function SlotCount({ executing, finishing, starting, max }: { executing: number; finishing: number; starting: number; max: number }) {
-  const { t } = usePanel()
-  return <>
-    {executing} / {max}
-    {finishing > 0 && <span className="dt-hint"> · {t('executorFinishing', { count: finishing })}</span>}
-    {starting > 0 && <span className="dt-hint"> · {t('executorStarting', { count: starting })}</span>}
-  </>
-}
 export function LoadState({ error, loading }: { error?: Error | undefined; loading: boolean }) {
   const { t } = usePanel()
   if (error) return <p className="dt-error" role="alert">{error.message}</p>

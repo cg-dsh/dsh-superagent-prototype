@@ -9,7 +9,7 @@ export interface Mark { label: string; tone: TagTone; dot: DotState; icon: IconN
 export function ticketMark(t: T, ticket: TicketStage & Pick<TicketSummary, 'ended'> & { slot?: 'finishing' }): Mark {
   // A Ticket holding a worker slot reads as working, never as waiting for a person, whatever stage it waits in.
   if (ticket.slot === 'finishing' && ticket.stage !== 'working') {
-    return { label: t('stage.workingFinishing'), tone: 'info', dot: 'ongoing', icon: 'running', hint: t('stage.workingFinishingHint') }
+    return { label: t('stage.working'), tone: 'info', dot: 'ongoing', icon: 'running' }
   }
   switch (ticket.stage) {
     case 'ended': return { label: valueLabel(t, 'outcome', ticket.ended?.outcome), tone: 'neutral', dot: 'idle', icon: 'stop' }
@@ -20,7 +20,8 @@ export function ticketMark(t: T, ticket: TicketStage & Pick<TicketSummary, 'ende
       return { label: t(`stage.${action}`), tone: action === 'failed' ? 'danger' : 'warning', dot: action === 'failed' ? 'error'
         : 'warning', icon }
     }
-    case 'working': return ticket.action === 'queued' ? { label: t('stage.queued'), tone: 'neutral', dot: 'idle', icon: 'queue' }
+    case 'working': return ticket.action === 'queued' ? { label: t('stage.queued'), tone: 'neutral', dot: 'idle', icon: 'queue',
+      hint: t('stage.queuedHint') }
       : { label: t('stage.working'), tone: 'info', dot: 'ongoing', icon: 'running' }
     default: return { label: t('stage.idle'), tone: 'neutral', dot: 'idle', icon: 'clock' }
   }

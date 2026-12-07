@@ -20,7 +20,7 @@ The tabs follow the workflow: **Overview**, **Source**, **Trigger**, **Eval**, *
 | Source | Source state, setup problems and non-zero counts. Filtered Triggers and dropped messages cover the same 24-hour window as Overview |
 | Trigger | Threads filtered by Subscribed, Evaluating, New Triggers in 24 h, or All Threads. Each Thread shows its Triggers newest first, Decisions and Subscriptions |
 | Eval | Decisions with their reason and matched rules |
-| Execution | Executor state, Pause processing, and Tickets filtered by Open, Pending, Working, Waiting for a Trigger or Ended. Ticket details show actions, authorization, waiting Inputs, Subscriptions and Assignments. The header counts the turns running as Executing, then says how many Tickets are finishing background work or only starting when those are non-zero. A Ticket card holding a worker slot reads **Working · finishing** and sits under Working, never under Awaiting review or Awaiting answer; it returns to its waiting label when the slot is released |
+| Execution | Executor state, Pause processing, and Tickets filtered by Open, Pending, Working, Waiting for a Trigger or Ended. Ticket details show actions, authorization, waiting Inputs, Subscriptions and Assignments. The header shows the executor slots in use as Executing against the limit. A Ticket card holding a worker slot reads **Working** and sits under Working, never under Pending (the person stages: Awaiting review, Awaiting answer, Blocked, Failed); a Ticket queued for a slot reads **Queued**, with a hover hint that it waits for a free executor slot, and also sits under Working. Pending holds only Tickets waiting on a person, and a released slot returns its card to that waiting label on the next read |
 | Settings | Sources, Eval, Execution, Prompts and Deployment. Each group includes its save history |
 
 ### Reading individual records
@@ -31,7 +31,7 @@ A human follow-up still owned by an Executor is marked **Delivered to Ticket**, 
 
 Ticket details show the originating Trigger, Decision and reason, scope and Policy version. Assignments and secondary details are folded below the immediate actions. **Retry** is available for failed Input delivery or a Ticket waiting for a person after a blocked or failed Report. Ended Tickets show outcomes such as **Pull request merged** or **Stopped by a person**.
 
-A Ticket still holding a worker slot — its turn runs, its shell jobs or subagents finish after that turn, or its start is reserved — is shown as working even when its domain stage waits for a person. The card shows one label, **Working · finishing**, with a tooltip saying the slot is still held; it appears under Working rather than among the cards awaiting a person, and falls back to its waiting label once the slot is released.
+A Ticket still holding a worker slot — its turn runs, its shell jobs or subagents run after that turn, or its start is reserved — is shown as **Working** even when its domain stage would wait for a person. It appears under Working rather than in Pending, which holds only the person stages, and falls back to its waiting label once the slot is released. A Ticket with a pending Assignment is **Queued**, with a hover hint that it waits for a free executor slot, and is also listed under Working rather than Pending.
 
 ## Settings groups
 
