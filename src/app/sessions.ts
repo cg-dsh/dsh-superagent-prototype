@@ -175,44 +175,48 @@ export class Sessions {
     await this.agentDelivery.send(result.agent, key(requestId), text, mode, this.host.lifetime, authorize, accepted)
   }
   /**
-   * Replaces the orchestrator's visible history with `text`, in the same session.
+   * Replaces the orchestrator's visible history with `text`, in the same session, and returns the seq of the replacement
+   * event, or undefined when it refused and left the history intact.
    *
    * The session id, its log and its title stay, and the model's next request sees the system prompt followed by this text;
    * the events it shadows remain in the log and readable. This is the same surface replacement compaction uses, with the
    * handover built from the store instead of a model summary.
    */
-  async replaceMasterHistory(text: string): Promise<boolean> {
+  async replaceMasterHistory(text: string): Promise<number | undefined> {
     const resolved = await this.ctx.sessionController.resolveAgent(this.host.masterId() as SessionId)
-    if ('error' in resolved) return false
+    if ('error' in resolved) return undefined
     const session = resolved.agent.session
     const events = session.snapshotEvents()
     const nodes = foldSurface(events).nodes
     const bySeq = new Map(events.map(event => [event.seq, event]))
     // Node 0 is the system prompt, and a user message may not shadow it: keep it and replace everything after it.
     const head = nodes.findIndex(seq => bySeq.get(seq)?.type !== 'system/message')
-    if (head < 1 || head >= nodes.length) return false
+    if (head < 1 || head >= nodes.length) return undefined
     const shadowed = nodes.slice(head)
     const start = shadowed[0]!
     const end = shadowed[shadowed.length - 1]!
-    session.append('user/message', {
+    return session.append('user/message', {
       id: messageId(key('handover', this.host.masterId())),
       role: 'user',
       content: [{ type: 'text', text }],
       source: { kind: 'user' },
-    }, { surfaceOp: { op: 'replace', startSeq: start, endSeq: end }, sourceEventSeqs: [...shadowed] })
-    return true
+    }, { surfaceOp: { op: 'replace', startSeq: start, endSeq: end }, sourceEventSeqs: [...shadowed] }).seq
   }
 
-  /** The size of the prompt a session's last request sent: uncached input plus what the provider served from cache. */
-  async promptSize(sessionId: string): Promise<number> {
+  /**
+   * The size of the prompt a session's last request sent — uncached input plus what the provider served from cache — with
+   * the seq of the usage event it came from. The seq says whether the sample is newer than a history replacement, whose
+   * own event shifts it: a replacement produces no usage sample until the model is called again.
+   */
+  async promptUsage(sessionId: string): Promise<{ size: number; seq?: number }> {
     const resolved = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
-    if ('error' in resolved) return 0
+    if ('error' in resolved) return { size: 0 }
     const events = resolved.agent.session.snapshotEvents()
     for (let index = events.length - 1; index >= 0; index -= 1) {
       const usage = (events[index]!.data as { usage?: { inputTokens?: number; cacheReadTokens?: number } }).usage
-      if (usage?.inputTokens !== undefined) return usage.inputTokens + (usage.cacheReadTokens ?? 0)
+      if (usage?.inputTokens !== undefined) return { size: usage.inputTokens + (usage.cacheReadTokens ?? 0), seq: events[index]!.seq }
     }
-    return 0
+    return { size: 0 }
   }
 
   /** The last text a session said, which a handover carries as the verdict of the session it replaces. */

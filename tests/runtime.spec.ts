@@ -12,6 +12,7 @@ import { jobRegistry } from './fixtures/host.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
 import { mandateInstructions } from '../src/executor/dsh.ts'
 import { masterPrompt } from '../src/app/context.ts'
+import { MASTER_CONTEXT_LIMIT } from '../src/app/handover.ts'
 import { reference, testMachine } from './fixtures/deployment.ts'
 import type { Machine } from '../src/deployment.ts'
 import { SCHEMA_VERSION, Store } from '../src/app/store.ts'
@@ -1812,4 +1813,38 @@ it('keeps the Policy the main Session judges by in its prompt, after admission a
   await runtime.settings.save('policy', { ...saved.policy, rules: rules.map(rule => ({ ...rule, enabled: false })) }, runtime.store.blockRevision('policy'), 'panel')
   expect(policy()).toContain('No rule is enabled: a proactive candidate can only be ignored.')
   expect(policy()).toContain('The accept mode and the rules decide proactive candidates only')
+})
+
+it('replaces the orchestrator history once per request, not once per delivery', async () => {
+  const headroom = () => (runtime as unknown as { masterHeadroom(): Promise<void> }).masterHeadroom()
+  // The pre-replacement sample stays the latest one until the model is called again, so `seq` does not move.
+  const usage = vi.spyOn(runtime.sessions, 'promptUsage').mockResolvedValue({ size: MASTER_CONTEXT_LIMIT + 1, seq: 5 })
+  // Each replacement appends an event after every existing one, so its seq grows past the sample it replaces.
+  let appended = 100
+  const replace = vi.spyOn(runtime.sessions, 'replaceMasterHistory').mockImplementation(async () => appended++)
+  // Two deliveries with the same usage sample: one replacement.
+  await headroom()
+  await headroom()
+  expect(replace).toHaveBeenCalledTimes(1)
+  // The burst of 13 deliveries a review produces before the next request, through the delivery point itself, still
+  // yields one handover, not 13.
+  for (let delivery = 0; delivery < 13; delivery += 1) {
+    await runtime.sessions.prompt(runtime.masterId, `review-comment-${delivery}`, `review comment ${delivery}`, 'queue')
+  }
+  expect(replace).toHaveBeenCalledTimes(1)
+  // The next request measured again, newer than the replacement and still past the limit: one more replacement.
+  usage.mockResolvedValue({ size: MASTER_CONTEXT_LIMIT + 10, seq: 101 })
+  await headroom()
+  expect(replace).toHaveBeenCalledTimes(2)
+  // A newer sample below the limit never rotates, whatever its seq.
+  usage.mockResolvedValue({ size: MASTER_CONTEXT_LIMIT - 1, seq: 999 })
+  await headroom()
+  expect(replace).toHaveBeenCalledTimes(2)
+  // A refused replacement records nothing, so the next delivery retries.
+  usage.mockResolvedValue({ size: MASTER_CONTEXT_LIMIT + 1, seq: 1000 })
+  replace.mockResolvedValueOnce(undefined)
+  await headroom()
+  expect(replace).toHaveBeenCalledTimes(3)
+  await headroom()
+  expect(replace).toHaveBeenCalledTimes(4)
 })

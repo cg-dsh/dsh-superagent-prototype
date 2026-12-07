@@ -82,22 +82,30 @@ export class Runtime extends Service implements SourceHost {
    */
   private async masterHeadroom(): Promise<void> {
     if (this.closing() || this.rotating) return
-    const size = await this.sessions.promptSize(this.masterId)
-    if (size < MASTER_CONTEXT_LIMIT) return
+    const usage = await this.sessions.promptUsage(this.masterId)
+    if (usage.size < MASTER_CONTEXT_LIMIT) return
+    // A replacement appends its own event but produces no usage sample: until the model is called again, the latest sample
+    // is still the pre-replacement one. Rotating only on a sample newer than the last replacement keeps a burst of
+    // deliveries to one handover, while a request that still measures past the limit rotates again.
+    const replaced = this.replacedAt.get(this.masterId)
+    if (usage.seq === undefined || (replaced !== undefined && usage.seq <= replaced)) return
     this.rotating = true
     try {
-      await this.rotateMaster(size)
+      await this.rotateMaster(usage.size)
     } finally {
       this.rotating = false
     }
   }
 
   private async rotateMaster(size: number): Promise<void> {
+    const masterId = this.masterId
     const at = new Date().toISOString()
     const text = handover({ tickets: this.store.tickets.list(), decisions: this.store.decisions.list(),
-      verdict: await this.sessions.lastText(this.masterId), at })
+      verdict: await this.sessions.lastText(masterId), at })
     try {
-      if (!await this.sessions.replaceMasterHistory(text)) return
+      const seq = await this.sessions.replaceMasterHistory(text)
+      if (seq === undefined) return
+      this.replacedAt.set(masterId, seq)
       this.runtimeHealth.set({ state: 'ready', detail: `orchestrator history replaced at ${size.toLocaleString('en')} tokens`, at })
     } catch (error) {
       // A refused replacement leaves the history intact; the delivery proceeds rather than failing.
@@ -110,6 +118,8 @@ export class Runtime extends Service implements SourceHost {
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
   private master = ''
   private rotating = false
+  /** The seq of each master session's last history replacement, so a usage sample that predates it rotates nothing. */
+  private readonly replacedAt = new Map<string, number>()
   /** The orchestrator session id; its history is replaced in place once its prompt passes the limit. */
   get masterId(): string { return this.master }
   private readonly sourceLinks = new TextCache(200_000)
