@@ -101,9 +101,18 @@ export function ActionLink({ href, children, icon = 'external' }: { href: string
   return <a className="dt-btn dt-btn-outline dt-btn-sm" href={href} {...external}><span className="dt-btn-icon"><Icon name={icon}
     size={14} /></span>{children}</a>
 }
-export function StageMark({ state, icon, label }: { state: DotState; icon: IconName; label: string }) {
-  return <span className="dt-stage" data-state={state}>{state === 'ongoing' ? <StateDot state="ongoing" /> : <Icon name={icon}
+export function StageMark({ state, icon, label, title }: { state: DotState; icon: IconName; label: string; title?: string }) {
+  return <span className="dt-stage" data-state={state} title={title}>{state === 'ongoing' ? <StateDot state="ongoing" /> : <Icon name={icon}
     size={14} />}{label}</span>
+}
+/** Worker-slot counts: turns running against the limit, with finishing and starting shown only when they exist. */
+export function SlotCount({ executing, finishing, starting, max }: { executing: number; finishing: number; starting: number; max: number }) {
+  const { t } = usePanel()
+  return <>
+    {executing} / {max}
+    {finishing > 0 && <span className="dt-hint"> · {t('executorFinishing', { count: finishing })}</span>}
+    {starting > 0 && <span className="dt-hint"> · {t('executorStarting', { count: starting })}</span>}
+  </>
 }
 export function LoadState({ error, loading }: { error?: Error | undefined; loading: boolean }) {
   const { t } = usePanel()

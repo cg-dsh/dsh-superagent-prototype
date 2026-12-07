@@ -159,8 +159,24 @@ export function threadFacts(store: Store, thread: Thread) {
   return { key: thread.key, source: thread.ref.source, title: threadTitle(store, thread), ...url ? { url } : {}, facts: (thread.meta.facts ?? {}) as ThreadFacts }
 }
 export type ThreadFactsView = ReturnType<typeof threadFacts>
-export const ticketLine = (view: Snapshot, ticket: Ticket) => ({ ...ticketSummary(ticket),
-  threads: view.threadsOf(ticket.id).map(thread => threadFacts(view.store, thread)) })
+/**
+ * A Ticket card's stage: a Ticket holding a worker slot reads as working, never as waiting for a person, because one card
+ * cannot be both. Everything else keeps the domain stage, and the card falls back to it once the slot is released.
+ */
+export function displayStage(stage: TicketStage, id: string, holders: readonly string[]): TicketStage {
+  return (stage.stage === 'person' || stage.stage === 'idle') && holders.includes(id) ? { stage: 'working' } : stage
+}
+/**
+ * A Ticket's list row. `holders` are the Tickets holding a worker slot now: one whose domain stage waits for a person or
+ * waits for a Trigger is shown as working, with `slot: 'finishing'` so the card says its background work is why.
+ */
+export const ticketLine = (view: Snapshot, ticket: Ticket, holders: readonly string[] = []) => {
+  const summary = ticketSummary(ticket)
+  // The domain stage stays on the record; `slot` is what lets the card read as working instead (see `displayStage`).
+  const holding = (summary.stage === 'person' || summary.stage === 'idle') && holders.includes(ticket.id)
+  return { ...summary, ...holding ? { slot: 'finishing' as const } : {},
+    threads: view.threadsOf(ticket.id).map(thread => threadFacts(view.store, thread)) }
+}
 export function threadTitle(store: Pick<Store, 'read'>, thread: Thread): string {
   const label = attribute(thread.meta.label)
   if (label) return label

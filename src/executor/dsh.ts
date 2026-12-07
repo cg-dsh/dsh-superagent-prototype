@@ -176,8 +176,12 @@ export class WorkerSlots {
    * @param max - Returns the configured maximum number of concurrent worker slots.
    */
   constructor(private readonly running: () => string[], private readonly max: () => number) {}
+  /** Ticket IDs holding a slot now: a running worker, or a start reserved but not running yet, each once. */
+  holders(): string[] { return [...new Set([...this.running(), ...this.starting.keys()])] }
+  /** Ticket IDs with an in-flight launch or wake reservation. */
+  reserved(): string[] { return [...this.starting.keys()] }
   /** Number of slots currently in use across running workers and starting reservations. */
-  used(): number { return new Set([...this.running(), ...this.starting.keys()]).size }
+  used(): number { return this.holders().length }
   /** How many launches may run concurrently: the slots not held by a running worker or a wake reservation. */
   launches(): number {
     const wakes = [...this.starting].flatMap(([ticketId, by]) => by !== 'launch' ? [ticketId] : [])
@@ -405,7 +409,27 @@ export class DshExecutor implements Executor {
   /** Whether a ticket's worker holds a worker slot: its turn runs, or its shell jobs or subagents do after its turn ended. */
   private running(ticket: Ticket): boolean {
     if (!runningAssignment(ticket)) return false
-    return this.host.context.agents.get(workerSessionId(ticket.id) as SessionId)?.status === 'running' || this.settling.has(ticket.id)
+    return this.executing(ticket) || this.settling.has(ticket.id)
+  }
+  /** Whether the ticket's worker turn is running now, rather than only its background work after that turn. */
+  private executing(ticket: Ticket): boolean {
+    return !!runningAssignment(ticket) && this.host.context.agents.get(workerSessionId(ticket.id) as SessionId)?.status === 'running'
+      && !this.settling.has(ticket.id)
+  }
+  /**
+   * How worker slots are occupied now, split without overlap: `executing` turns run, `finishing` turns ended while their
+   * shell jobs or subagents still hold the slot, and `starting` launches or wakes are reserved but no turn runs yet.
+   * `executing + finishing = activeCount()`; adding `starting` gives the slots `used()` counts, so the three together are
+   * what consumes slots. `holders` names every one of those tickets.
+   */
+  slotUsage(): { executing: number; finishing: number; starting: number; holders: string[] } {
+    const running = this.host.store.tickets.open().filter(ticket => this.running(ticket))
+    const executing = running.filter(ticket => this.executing(ticket)).length
+    // A reservation never coexists with a running worker for the same ticket, but exclude one rather than count it twice.
+    const runningIds = new Set(running.map(ticket => ticket.id))
+    const starting = this.slots.reserved().filter(id => !runningIds.has(id))
+    return { executing, finishing: running.length - executing, starting: starting.length,
+      holders: [...new Set([...runningIds, ...starting])] }
   }
   /** Marks a ticket failed after its launch fails; the ticket waits until new human input or an explicit retry arrives. */
   private launchFailed(ticketId: string, assignmentId: string, error: unknown): void {

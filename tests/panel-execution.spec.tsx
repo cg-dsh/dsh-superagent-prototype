@@ -40,6 +40,39 @@ it('lists Tickets under Execution by who they wait on, with the Executor state a
   expect(server.settings).toMatchObject({ paused: true, executor: { maxWorkers: 4 } })
 })
 
+it('shows the slots turns run in, and names finishing and starting work only when it exists', async () => {
+  server.slots = { executing: 1, finishing: 1, starting: 1 }
+  await mount()
+  await click(zh['tab.execution'])
+  expect(all('.dt-status-line .dt-lv').map(item => item.textContent)).toEqual([
+    `${zh.executingLabel} 1 / 3 · ${zh.executorFinishing.replace('{count}', '1')} · ${zh.executorStarting.replace('{count}', '1')}`, `${zh.queuedLabel} 0`])
+  // A zero finishing or starting count takes no space.
+  server.slots = { executing: 1, finishing: 0, starting: 0 }
+  await remount()
+  expect(all('.dt-status-line .dt-lv')[0]?.textContent).toBe(`${zh.executingLabel} 1 / 3`)
+})
+
+it('reads a Ticket holding a worker slot as working, groups it there, and returns it to waiting when the slot is released', async () => {
+  const review = (id: string, title: string) => ticketSummary({ id, title, threads: [] }, { stage: 'person', action: 'review' })
+  server.tickets.open = [review('t5', '正在收尾的工单'), review('t6', '真正待验收的工单')]
+  server.holders = ['t5']
+  at({ page: 'execution' })
+  await mount()
+  const stages = () => all('.dt-list .dt-ticket .dt-stage')
+  expect(stages().map(stage => stage.textContent)).toEqual([zh['stage.workingFinishing'], zh['stage.review']])
+  expect(stages()[0]?.getAttribute('title')).toBe(zh['stage.workingFinishingHint'])
+  // Grouping follows the label: the working filter lists the slot holder, the person filter only the real wait.
+  await click(zh['ticketFilter.working'])
+  expect(all('.dt-list .dt-ticket .dt-open').map(open => open.textContent)).toEqual(['正在收尾的工单'])
+  await click(zh['ticketFilter.person'])
+  expect(all('.dt-list .dt-ticket .dt-open').map(open => open.textContent)).toEqual(['真正待验收的工单'])
+  // Released, it goes back to waiting for a person on the next read.
+  server.holders = []
+  at({ page: 'execution' })
+  await remount()
+  expect(stages().map(stage => stage.textContent)).toEqual([zh['stage.review'], zh['stage.review']])
+})
+
 it('stops an open Ticket from its page after confirmation', async () => {
   await mount()
   await click('修复回归')

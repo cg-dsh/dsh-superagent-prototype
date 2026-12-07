@@ -97,6 +97,9 @@ export interface PanelServer {
   /** Requests with undeclared query params or invalid body presence; asserted empty after each test. */
   misuse: string[]
   queued: Set<string>
+  /** Ticket ids the executor reports holding a worker slot; `slots` is its executing/finishing/starting split. */
+  holders: string[]
+  slots: { executing: number; finishing: number; starting: number }
   searching?: (query: string) => Promise<void>
   setup: SetupView
   health: Record<string, Health>
@@ -158,7 +161,8 @@ function sourceStatuses(): SourceStatusRow[] {
   })
 }
 const stateView = (): StateView => ({
-  setup: server.setup, load: { running: server.setup.problem ? 0 : 2, queued: 0, maxWorkers: server.settings.executor.maxWorkers },
+  setup: server.setup, load: { running: server.setup.problem ? 0 : 2, queued: 0, ...server.slots, holders: server.holders,
+    maxWorkers: server.settings.executor.maxWorkers },
   masterId: 'master', paused: server.settings.paused,
   // The panel does not read health; the service script does.
   health: {},
@@ -195,7 +199,9 @@ const overviewView = (): ApiResponse<'GET overview'> => {
         .map(([name, item]) => ({ kind: 'runtime-error' as const, name, detail: item.detail })),
       ...Object.values(server.settings.policy.sources).some(part => part.allowed.length) ? [] : [{ kind: 'no-allowed' as const }],
       ...server.failing.map(outgoing => ({ kind: 'outgoing' as const, outgoing }))],
-    person: server.person, executor: { running: 2, queued: 0, maxWorkers: server.settings.executor.maxWorkers, idle: 1 },
+    // As on the host: a Ticket holding a slot is not waiting for a person, so it is not in the person cards.
+    person: server.person.filter(ticket => !(ticket.stage === 'person' || ticket.stage === 'idle') || !server.holders.includes(ticket.id)),
+    executor: { running: 2, queued: 0, ...server.slots, holders: server.holders, maxWorkers: server.settings.executor.maxWorkers, idle: 1 },
     flow: { received: 12, filtered: 2, triggers: 10, judged: 5, accepted: 1, evaluating: 0,
       dropped: server.dropped.filter(item => item.dropped.at >= dayAgo()).length },
     policyVersion: 'abcdef1234567890',
@@ -247,7 +253,8 @@ function initial(): PanelServer {
     en: 'Feishu message' } }
   const defaults = { revision: 0, previousRevision: null, savedAt: '', source: 'defaults' }
   return {
-    health: {}, down: false, pending: 0, opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [],
+    health: {}, down: false, pending: 0, opened: [], requests: [], misuse: [], queued: new Set(), holders: [],
+    slots: { executing: 2, finishing: 0, starting: 0 }, dropped: [], failing: [],
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
       accounts: { repository: 'acme/widgets', agent: 'agent-bot', feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot',
         name: 'Widgets Bot' } } },
@@ -324,8 +331,14 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     ({ items: query.kind === 'ignore' ? [] : [acceptDecision()], next_offset: null }) },
   'POST decisions/:id/dismiss': { answer: ({ params }) => params.id === 'u1' ? { dismissed: true } : refuse(404,
     'Unavailable Eval not found') },
-  'GET tickets': { query: ['state', 'offset', 'limit'], answer: ({ query }) => page(server.tickets[query.state === 'ended' ? 'ended'
-    : 'open']) },
+  'GET tickets': { query: ['state', 'offset', 'limit'], answer: ({ query }) => {
+    // As on the host: a Ticket holding a slot reads as working, so it is listed and filtered as working.
+    const rows = server.tickets[query.state === 'ended' ? 'ended' : 'open'].map(ticket =>
+      (ticket.stage === 'person' || ticket.stage === 'idle') && server.holders.includes(ticket.id)
+        ? { ...ticket, slot: 'finishing' as const } : ticket)
+    const stage = (ticket: (typeof rows)[number]) => ticket.slot ? 'working' : ticket.stage
+    return page(query.state === 'ended' || query.state === 'open' ? rows : rows.filter(ticket => stage(ticket) === query.state))
+  } },
   'GET tickets/:id': { answer: ({ params }) => server.ticketDetails[params.id] ?? refuse(404, 'Ticket not found') },
   'POST tickets/:id/retry': { answer: ({ params }) => {
     const ticket = ticketOf(params.id)

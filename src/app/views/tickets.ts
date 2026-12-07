@@ -3,7 +3,7 @@ import { liveTicket, threadKey, ticketStage, type AcceptMode, type AdmissionCell
   type TicketStage } from '../../core/index.ts'
 import { workerSessionId } from '../../executor/dsh.ts'
 import type { Store } from '../store.ts'
-import { channelLink, decisionView, page, queueOrder, snapshot, threadSummary, ticketLine, type Snapshot,
+import { channelLink, decisionView, displayStage, page, queueOrder, snapshot, threadSummary, ticketLine, type Snapshot,
   type ViewHost } from './records.ts'
 import { markdown, preview } from './text.ts'
 
@@ -32,26 +32,35 @@ export function basisFacts(basis: MandateBasis, rule: Snapshot['rule']): { facts
   if (authority) facts.push({ name: 'legacyAuthority', value: authority })
   return { facts, legacy: authority !== undefined }
 }
-export function ticketList(host: ViewHost, stage: 'open' | TicketStage['stage'], offset: number, limit: number) {
+export function ticketList(host: ViewHost, stage: 'open' | TicketStage['stage'], offset: number, limit: number,
+  holders: readonly string[] = []) {
   const view = snapshot(host)
   const { store } = view
-  const shown = (ticket: Ticket) => stage === 'open' ? liveTicket(ticket) : ticketStage(ticket).stage === stage
+  // A Ticket holding a worker slot is listed under working, not under the stage it would otherwise wait in.
+  const shown = (ticket: Ticket) => stage === 'open' ? liveTicket(ticket) : displayStage(ticketStage(ticket), ticket.id, holders).stage === stage
   const tickets = (stage === 'ended' ? store.tickets.list() : store.tickets.open()).filter(shown).sort(queueOrder)
   const result = page(tickets, offset, limit)
-  return { ...result, items: result.items.map(ticket => ticketRow(view, ticket)) }
+  return { ...result, items: result.items.map(ticket => ticketRow(view, ticket, holders)) }
 }
 export type TicketListView = ReturnType<typeof ticketList>
-export function ticketRow(view: Snapshot, ticket: Ticket) {
-  const line = ticketLine(view, ticket)
+export function ticketRow(view: Snapshot, ticket: Ticket, holders: readonly string[] = []) {
+  const line = ticketLine(view, ticket, holders)
   const channel = ticket.channels[0]
-  const reply = line.stage === 'person' && channel ? channelLink(view, channel) : undefined
+  const reply = displayStage(line, ticket.id, holders).stage === 'person' && channel ? channelLink(view, channel) : undefined
   return { ...line, ...reply ? { reply } : {} }
 }
-/** Executor slot utilization: `running` worker Sessions in an active turn (which occupy slots and are interrupted by a restart), and tickets `queued` for a slot. */
-export interface ExecutorLoad { running: number; queued: number }
-export function executorLoad(store: Store, running: number): ExecutorLoad {
+/** How worker slots are occupied: turns running, turns ended with background work still holding a slot, and starts reserved. */
+export interface ExecutorSlots { executing: number; finishing: number; starting: number; holders: string[] }
+/**
+ * Executor slot utilization: `running` worker Sessions in an active turn or finishing background work (which occupy slots
+ * and are interrupted by a restart), plus the split `executing`/`finishing`/`starting` and the `holders`' ticket ids; and
+ * tickets `queued` for a slot.
+ */
+export interface ExecutorLoad extends ExecutorSlots { running: number; queued: number }
+export function executorLoad(store: Store, running: number,
+  slots: ExecutorSlots = { executing: 0, finishing: 0, starting: 0, holders: [] }): ExecutorLoad {
   const queued = (ticket: Ticket) => { const stage = ticketStage(ticket); return stage.stage === 'working' && stage.action === 'queued' }
-  return { running, queued: store.tickets.open().filter(queued).length }
+  return { running, queued: store.tickets.open().filter(queued).length, ...slots }
 }
 export function ticketDetail(host: ViewHost, id: string) {
   const { store } = host

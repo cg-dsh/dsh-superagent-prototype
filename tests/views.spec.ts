@@ -9,7 +9,7 @@ import { SourceRegistry } from '../src/sources/registry.ts'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { githubKind } from '../src/sources/github.ts'
 import { newestFirst, personSince, queueOrder, snapshot, threadSummary, ticketSummary, triggerView } from '../src/app/views/records.ts'
-import { basisFacts, ticketDetail } from '../src/app/views/tickets.ts'
+import { basisFacts, ticketDetail, ticketList } from '../src/app/views/tickets.ts'
 import { threadDetail } from '../src/app/views/threads.ts'
 import { droppedReplies, sourcesStatus } from '../src/app/views/sources.ts'
 import { overview } from '../src/app/views/overview.ts'
@@ -174,7 +174,7 @@ it('does not show a follow-up that reached a ticket as waiting for an Eval, thou
   expect(threadSummary(snapshot(host), store.threads.get('feishu:oc_1:om_root')!)).toMatchObject({ stage: 'queued', pending: 1 })
 })
 
-const load = { running: 0, queued: 0 }
+const load = { running: 0, queued: 0, executing: 0, finishing: 0, starting: 0, holders: [] }
 const problems = (host: ReturnType<typeof views>, health: Parameters<typeof overview>[1] = {}) =>
   overview(host, health, 'v1', load).problems
 
@@ -341,4 +341,28 @@ it('reads each ticket a page\'s follow-ups reached once, and nothing for a messa
   const records = { tickets: { get: vi.fn() }, threads: { get: vi.fn() }, triggers: store.triggers }
   expect(followupOwners(store.triggers.get('f3')!, records)).toEqual([])
   expect([records.tickets.get, records.threads.get].map(read => read.mock.calls.length)).toEqual([0, 0])
+})
+
+it('lists a Ticket holding a worker slot under working, and never among those waiting for a person', () => {
+  const host = views()
+  // A ready Report makes the domain stage person/review, which is what the card would otherwise show.
+  const review = (id: string, report = 'ready'): Ticket => ({ id, title: id, decisionId: 'd', channels: [], inputs: [], undelivered: [],
+    createdAt: at, updatedAt: at, mandate: { strength: 'explicit', policyVersion: 'v', basis: { via: 'listed' }, actor: { source: 'x', id: 'a' }, scope: '' },
+    origin: { triggerId: 'x', triggerIds: ['x'] },
+    assignments: [{ id: `a-${id}`, state: 'running', createdAt: at, report: { state: report, summary: '', at } }] }) as unknown as Ticket
+  store.tickets.save(review('holding'))
+  store.tickets.save(review('waiting'))
+  store.tickets.save(review('busy', 'progress'))
+  const ids = (items: { id: string }[]) => items.map(item => item.id).sort()
+  // Without a slot both reviews wait for a person.
+  expect(ids(ticketList(host, 'person', 0, 20).items)).toEqual(['holding', 'waiting'])
+  // Holding one moves a review card under working, marked as finishing; the truly waiting one stays put.
+  const holders = ['holding', 'busy']
+  expect(ids(ticketList(host, 'person', 0, 20, holders).items)).toEqual(['waiting'])
+  const working = ticketList(host, 'working', 0, 20, holders).items
+  expect(working.map(item => [item.id, item.stage, item.slot]).sort()).toEqual([['busy', 'working', undefined], ['holding', 'person', 'finishing']])
+  // The overview groups the same way, and a slot-holding Ticket no longer counts as idle.
+  const view = overview(host, {}, 'v1', { running: 2, queued: 0, executing: 1, finishing: 1, starting: 0, holders })
+  expect(view.person.map(item => item.id)).toEqual(['waiting'])
+  expect(view.executor).toMatchObject({ executing: 1, finishing: 1, starting: 0, holders })
 })

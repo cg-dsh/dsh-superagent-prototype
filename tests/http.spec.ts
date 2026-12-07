@@ -52,6 +52,22 @@ it('answers each kind of failure with its own status', async () => {
   expect(await call('POST', 'executor/pause', 'not json')).toEqual({ status: 400, body: { error: 'The request body is not JSON' } })
 })
 
+it('splits the worker slots into executing, finishing and starting, with the ids holding them', async () => {
+  const settings = SettingsSchema.parse({})
+  const call = serve({
+    store: { settings: () => settings, tickets: { open: () => [] } },
+    executor: { activeCount: () => 3,
+      slotUsage: () => ({ executing: 1, finishing: 1, starting: 1, holders: ['t1', 't2', 't3'] }) },
+    machine: { stateDir: '/tmp/dsh-superagent-state', promptMaxChars: { get: () => 100000 }, admissionContextMaxPages: { get: () => 10 },
+      admissionContextTimeoutMs: { get: () => 15000 } },
+    masterId: 'master', health: {}, configured: () => false,
+  })
+  const { status, body } = await call('GET', 'state')
+  expect(status).toBe(200)
+  expect(body.load).toEqual({ running: 3, queued: 0, executing: 1, finishing: 1, starting: 1, holders: ['t1', 't2', 't3'],
+    maxWorkers: settings.executor.maxWorkers })
+})
+
 it('decodes path parameters and parses each route\'s query', async () => {
   const seen: unknown[] = []
   const call = serve({

@@ -4,9 +4,13 @@ import type { DshSuperagentKey } from './locales.ts'
 import { valueLabel, type T } from './text.ts'
 import type { DotState, IconName, TagTone } from './controls.tsx'
 
-export interface Mark { label: string; tone: TagTone; dot: DotState; icon: IconName }
+export interface Mark { label: string; tone: TagTone; dot: DotState; icon: IconName; hint?: string }
 
-export function ticketMark(t: T, ticket: TicketStage & Pick<TicketSummary, 'ended'>): Mark {
+export function ticketMark(t: T, ticket: TicketStage & Pick<TicketSummary, 'ended'> & { slot?: 'finishing' }): Mark {
+  // A Ticket holding a worker slot reads as working, never as waiting for a person, whatever stage it waits in.
+  if (ticket.slot === 'finishing' && ticket.stage !== 'working') {
+    return { label: t('stage.workingFinishing'), tone: 'info', dot: 'ongoing', icon: 'running', hint: t('stage.workingFinishingHint') }
+  }
   switch (ticket.stage) {
     case 'ended': return { label: valueLabel(t, 'outcome', ticket.ended?.outcome), tone: 'neutral', dot: 'idle', icon: 'stop' }
     case 'person': {

@@ -1,6 +1,6 @@
 /** Concurrent runtime behavior across overlapping triggers, deliveries, and worker launches. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { latestAssignment, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
+import { latestAssignment, ticketStage, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
 import { Later } from '../src/app/effects.ts'
 import { reportRelay } from '../src/app/notices.ts'
 import { WorkerSlots, inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
@@ -336,6 +336,7 @@ describe('a worker whose work runs in the background', () => {
     await vi.waitFor(() => expect(h.agents.get(one.sessionId)!.status).toBe('idle'))
     expect(h.jobs.service.wait).toHaveBeenCalledWith(job, expect.any(Number), one.sessionId, expect.anything())
     expect(h.runtime.executor.activeCount()).toBe(0)
+    expect(h.runtime.executor.slotUsage()).toEqual({ executing: 0, finishing: 0, starting: 0, holders: [] })
     expect(h.jobs.service.kill).not.toHaveBeenCalled()
     h.jobs.end(job)
     expect(h.agents.get(one.sessionId)!.status).toBe('idle')
@@ -432,6 +433,8 @@ describe('a worker whose work runs in the background', () => {
   it('keeps a worker busy with what it started after a message reached its ready ticket', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
+    // Its running turn is the one slot in use; nothing is finishing or reserved yet.
+    expect(h.runtime.executor.slotUsage()).toEqual({ executing: 1, finishing: 0, starting: 0, holders: [one.ticket.id] })
     // The ticket follows its pull request, so a ready report leaves it open.
     h.runtime.engine.bindThread(one.ticket.id, { source: 'github', id: '7' }, true)
     await h.runTool(one.sessionId, 'orchestrator_report', { state: 'ready', summary: 'PR ready' })
@@ -446,6 +449,13 @@ describe('a worker whose work runs in the background', () => {
     await new Promise(resolve => setTimeout(resolve, 10))
     expect(h.jobs.service.kill).not.toHaveBeenCalled()
     expect(h.runtime.executor.activeCount()).toBe(1)
+    // Its turn ended, but the shell job still holds the slot: the person-stage card is finishing, never executing.
+    const usage = h.runtime.executor.slotUsage()
+    expect(usage).toEqual({ executing: 0, finishing: 1, starting: 0, holders: [one.ticket.id] })
+    expect(ticketStage(ticket()).stage).toBe('person')
+    // The split is the occupancy: executing + finishing are the running slots, and adding starting gives every holder.
+    expect(usage.executing + usage.finishing).toBe(h.runtime.executor.activeCount())
+    expect(usage.holders).toHaveLength(usage.executing + usage.finishing + usage.starting)
     h.jobs.end(job); idle(one.sessionId)
     await vi.waitFor(() => expect(latestAssignment(ticket())?.report?.state).toBe('waiting'))
   })
