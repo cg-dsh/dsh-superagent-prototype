@@ -106,19 +106,19 @@ export async function moveIssuesToStatus(commands: Commands, repository: string,
   for (const issue of issues) {
     const items = await itemsOf(commands, repository, issue)
     if (!items.length) {
-      lines.push(`#${issue}: not on a project`)
+      lines.push('Project: not on a project')
       continue
     }
     for (const item of items) {
       const field = statusFieldOf(item.fieldValues.nodes) ?? await statusFieldOfProject(commands, item.project.id)
       if (!field) {
-        lines.push(`#${issue} [${item.project.title}]: no Status field`)
+        lines.push('Project: no Status field')
         ok = false
         continue
       }
       const option = pickOption(field.options, hint)
       if (!option) {
-        lines.push(`#${issue} [${item.project.title}]: no column matches "${hint}" (${field.options.map(item => item.name).join(', ')})`)
+        lines.push(`Project: no column matches "${hint}" (${field.options.map(item => item.name).join(', ')})`)
         ok = false
         continue
       }
@@ -126,11 +126,11 @@ export async function moveIssuesToStatus(commands: Commands, repository: string,
         ? item.fieldValues.nodes.find(value => value.field?.id === field.id)?.name ?? undefined
         : undefined
       if (current === option.name) {
-        lines.push(`#${issue} [${item.project.title}]: already ${option.name}`)
+        lines.push(`Project: already ${option.name}`)
         continue
       }
       await commands.graphql(z.unknown(), SET_MUTATION, { project: item.project.id, item: item.id, field: field.id, option: option.id })
-      lines.push(`#${issue} [${item.project.title}]: ${current ?? 'unset'} -> ${option.name}`)
+      lines.push(`Project: ${current ?? 'unset'} → ${option.name}`)
     }
   }
   return { lines, ok }

@@ -488,7 +488,7 @@ it('states an accepted GitHub Issue in progress and moves its project item when 
     .some(([args]) => args[1] === 'repos/acme/widgets/issues/12' && args.includes('status=In progress'))).toBe(true))
   expect(vi.mocked(Commands.prototype.gh).mock.calls
     .some(([args]) => args[1] === 'graphql' && args.join(' ').includes('projectItems'))).toBe(true)
-  expect(runtime.store.threads.get('github:12')?.meta.facts).toMatchObject({ issueStatus: { value: '#12: In progress' } })
+  expect(runtime.store.threads.get('github:12')?.meta.facts).toMatchObject({ issueStatus: { value: 'Issue: In progress' } })
 })
 
 it('relays an allowed sender\'s mention in a new Issue as an explicit candidate from the poll that reads its notification', async () => {

@@ -90,8 +90,8 @@ describe('accepting a Ticket from a GitHub Issue', () => {
     expect(read?.join(' ')).toContain('repo=widgets')
     expect(calls.find(args => args[1] === 'graphql' && args.join(' ').includes('updateProjectV2ItemFieldValue'))?.join(' '))
       .toContain('option=progress')
-    expect(factsAt(described, 'github:12').projectStatus).toMatchObject({ value: '#12 [Roadmap]: Backlog -> In Progress' })
-    expect(factsAt(described, 'github:12').issueStatus).toMatchObject({ value: '#12: In progress' })
+    expect(factsAt(described, 'github:12').projectStatus).toMatchObject({ value: 'Project: Backlog → In Progress' })
+    expect(factsAt(described, 'github:12').issueStatus).toMatchObject({ value: 'Issue: In progress' })
     // The statuses are a constant table: the Source reads no per-repository list.
     expect(calls.some(args => args.join(' ').includes('planning-statuses'))).toBe(false)
   })
@@ -108,7 +108,7 @@ describe('accepting a Ticket from a GitHub Issue', () => {
     expect(read?.join(' ')).toContain('repo=other')
     expect(read?.join(' ')).not.toContain('repo=widgets')
     expect(described.map(item => item.key)).toEqual(['github:acme/other#7', 'github:acme/other#7'])
-    expect(factsAt(described, 'github:acme/other#7').issueStatus).toMatchObject({ value: '#7: In progress' })
+    expect(factsAt(described, 'github:acme/other#7').issueStatus).toMatchObject({ value: 'Issue: In progress' })
   })
 
   it('leaves a Ticket accepted from a pull request or another Source alone', async () => {
@@ -131,8 +131,8 @@ describe('the Issue status of a merged PR', () => {
     expect(read?.join(' ')).toContain('repo=widgets')
     expect(calls.find(args => args[1] === 'graphql' && args.join(' ').includes('updateProjectV2ItemFieldValue'))?.join(' '))
       .toContain('option=testing')
-    expect(factsAt(described, 'github:42').projectStatus).toMatchObject({ value: '#12 [Roadmap]: Backlog -> Testing/Waiting for test' })
-    expect(factsAt(described, 'github:42').issueStatus).toMatchObject({ value: '#12: In review' })
+    expect(factsAt(described, 'github:42').projectStatus).toMatchObject({ value: 'Project: Backlog → Testing/Waiting for test' })
+    expect(factsAt(described, 'github:42').issueStatus).toMatchObject({ value: 'Issue: In review' })
   })
 
   it('records a retryable status failure as a problem fact and still moves the project item', async () => {
@@ -144,7 +144,7 @@ describe('the Issue status of a merged PR', () => {
     await moveToStatus(ctx, 'github:42', [{ number: 12, repository: 'acme/widgets' }])
     expect(calls.some(args => args.join(' ').includes('updateProjectV2ItemFieldValue'))).toBe(true)
     const facts = factsAt(described, 'github:42')
-    expect(facts.projectStatus).toMatchObject({ value: expect.stringContaining('-> Testing/Waiting for test') })
+    expect(facts.projectStatus).toMatchObject({ value: expect.stringContaining('→ Testing/Waiting for test') })
     expect(facts.projectStatus).not.toHaveProperty('problem')
     expect(facts.issueStatus).toMatchObject({ problem: true, value: expect.stringContaining('failed:') })
   })
@@ -159,7 +159,7 @@ describe('the Issue status of a merged PR', () => {
     expect(factsAt(described, 'github:42').projectStatus).toMatchObject({ value: 'Merged' })
     expect(factsAt(described, 'github:42').projectStatus).not.toHaveProperty('problem')
     // The Issue status is independent of the board and is still written.
-    expect(factsAt(described, 'github:42').issueStatus).toMatchObject({ value: '#12: In review' })
+    expect(factsAt(described, 'github:42').issueStatus).toMatchObject({ value: 'Issue: In review' })
   })
 
   it('still marks a retryable project failure as a problem', async () => {
@@ -167,7 +167,7 @@ describe('the Issue status of a merged PR', () => {
     const { ctx, described } = context(undefined)
     await moveToStatus(ctx, 'github:42', [{ number: 12, repository: 'acme/widgets' }])
     expect(factsAt(described, 'github:42').projectStatus).toMatchObject({ problem: true, value: expect.stringContaining('Server Error') })
-    expect(factsAt(described, 'github:42').issueStatus).toMatchObject({ value: '#12: In review' })
+    expect(factsAt(described, 'github:42').issueStatus).toMatchObject({ value: 'Issue: In review' })
   })
 
   it('scopes a merged PR of another repository to that repository, for the lookup and the write', async () => {
@@ -184,12 +184,12 @@ describe('the Issue status of a merged PR', () => {
     expect(calls.find(args => args[1] === 'repos/acme/other/issues/7'))
       .toEqual(['api', 'repos/acme/other/issues/7', '--method', 'PATCH', '-f', 'status=In review'])
     expect(calls.some(args => args[1] === 'repos/acme/widgets/issues/7')).toBe(false)
-    expect(factsAt(described, 'github:acme/other#1523').issueStatus).toMatchObject({ value: '#7: In review' })
+    expect(factsAt(described, 'github:acme/other#1523').issueStatus).toMatchObject({ value: 'Issue: In review' })
   })
 
   it('keeps writing the other Issues when one status write fails, without throwing', async () => {
     stub(path => { if (path === 'repos/acme/widgets/issues/7') throw new Error('nope') })
     const written = await setIssuesStatus(commands('acme/widgets'), [7, 8], planningStatus(ISSUE_STATUS_IN_REVIEW))
-    expect(written).toEqual({ ok: false, gone: false, failed: true, lines: ['#7: In review failed: nope', '#8: In review'] })
+    expect(written).toEqual({ ok: false, gone: false, failed: true, lines: ['Issue: In review failed: nope', 'Issue: In review'] })
   })
 })

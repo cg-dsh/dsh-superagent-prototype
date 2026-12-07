@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 // The Execution status, a Ticket, and the Execution settings.
 import { act } from 'react'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { en, zh } from '../src/client/locales.ts'
 import { usePanel, mount, remount, all, find, tab, click, type, text, field, at } from './fixtures/panel.tsx'
@@ -83,6 +85,30 @@ it('stops an open Ticket from its page after confirmation', async () => {
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain('停止“修复回归”')
   await click(zh.confirm)
   expect(server.requests.some(request => request.path === 'tickets/t1/stop' && request.method === 'POST')).toBe(true)
+})
+
+it('wraps a card\'s chips to its width and truncates a long fact with the full text on hover', async () => {
+  const long = 'Project: Triaging → In Progress with a long trailing explanation that must not spill'
+  const threads = [1, 2, 3, 4].map(number => threadSummary({ key: `github:${number}`, title: `#${number} 很长的线程`,
+    url: `https://github.com/acme/widgets/issues/${number}`,
+    facts: { projectStatus: { label: { zh: '项目状态', en: 'Project status' }, value: long },
+      issueStatus: { label: { zh: 'Issue 状态', en: 'Issue status' }, value: 'Issue: In progress' } } }))
+  server.tickets.open = [ticketSummary({ id: 't9', title: '很多链接的工单', threads })]
+  at({ page: 'execution' })
+  await mount()
+  const meta = document.querySelector<HTMLElement>('.dt-ticket-meta')!
+  // The row wraps instead of clipping its last chip, and each fact truncates rather than spilling. jsdom does not resolve
+  // class rules in getComputedStyle, so the stylesheet the panel ships is asserted where the class alone is not enough.
+  expect(meta.classList.contains('dt-ticket-meta')).toBe(true)
+  const css = readFileSync(join(process.cwd(), 'src/client/client.css'), 'utf8')
+  expect(css).toContain('.dt-ticket-meta { flex-wrap: wrap')
+  expect(css).toContain('.dt-chip-fact { min-width: 0; overflow: hidden')
+  expect(css).toContain('text-overflow: ellipsis')
+  const facts = all('.dt-ticket-meta .dt-chip-fact')
+  expect(facts).toHaveLength(8)
+  const wide = facts.find(fact => fact.textContent?.includes('Triaging'))!
+  expect(wide.className).toContain('dt-chip-fact')
+  expect(wide.getAttribute('title')).toBe(`项目状态 ${long}`)
 })
 
 it('shows a Ticket with its stage, its Mandate details with the Trigger and Decision behind it, its Threads, and the rest behind disclosures', async () => {

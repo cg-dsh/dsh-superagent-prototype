@@ -105,10 +105,12 @@ function ThreadChip({ thread }: { thread: Pick<ThreadFacts, 'source' | 'facts' |
   const { t } = usePanel()
   const cells = <>
     <span className="dt-chip-source">{valueLabel(t, 'source', thread.source)}</span>
-    {Object.entries(thread.facts).map(([id, fact]) => <span key={id} className={fact.problem ? 'dt-chip-fact dt-chip-problem'
-      : 'dt-chip-fact'}>
-      {fact.label && <span className="dt-chip-label">{localized(t, fact.label)}</span>}{localized(t, fact.value)}
-    </span>)}
+    {Object.entries(thread.facts).map(([id, fact]) => {
+      const text = `${fact.label ? `${localized(t, fact.label)} ` : ''}${localized(t, fact.value)}`
+      return <span key={id} className={fact.problem ? 'dt-chip-fact dt-chip-problem' : 'dt-chip-fact'} title={text}>
+        {fact.label && <span className="dt-chip-label">{localized(t, fact.label)}</span>}{localized(t, fact.value)}
+      </span>
+    })}
   </>
   return thread.url ? <a className="dt-chip dt-chip-link" href={thread.url} target="_blank" rel="noopener noreferrer" title={thread.title}>
     {cells}<span className="dt-chip-open"><Icon name="external" size={11} /></span>

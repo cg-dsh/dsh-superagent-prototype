@@ -277,14 +277,14 @@ div.dt-preview-head { color: var(--dsw-alias-label-secondary); }
 .dt-lv { white-space: nowrap; }
 .dt-lv-label { color: var(--dsw-alias-label-caption); }
 .dt-lv-value { color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; }
-.dt-chip { display: inline-flex; flex-wrap: wrap; max-width: 100%; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 6px; overflow: hidden; font-size: 11px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
-.dt-chip-source { padding: 0 6px; color: var(--dsw-alias-label-tertiary); background: var(--dsw-alias-bg-module-platform); }
-.dt-chip-fact { padding: 0 6px; border-left: 0.5px solid var(--dsw-alias-border-l3); white-space: nowrap; }
+.dt-chip { display: inline-flex; flex-wrap: nowrap; min-width: 0; max-width: 100%; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 6px; overflow: hidden; font-size: 11px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
+.dt-chip-source { flex: none; padding: 0 6px; color: var(--dsw-alias-label-tertiary); background: var(--dsw-alias-bg-module-platform); }
+.dt-chip-fact { min-width: 0; overflow: hidden; padding: 0 6px; border-left: 0.5px solid var(--dsw-alias-border-l3); text-overflow: ellipsis; white-space: nowrap; }
 .dt-chip-label { margin-right: 4px; color: var(--dsw-alias-label-caption); }
 .dt-chip-link { position: relative; z-index: 1; text-decoration: none; cursor: pointer; transition: border-color 120ms ease; }
 .dt-chip-link:hover { border-color: var(--dsw-alias-brand-primary); }
 .dt-chip-link:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
-.dt-chip-open { display: inline-flex; align-items: center; padding: 0 5px; border-left: 0.5px solid var(--dsw-alias-border-l3); color: var(--dsw-alias-brand-primary); }
+.dt-chip-open { display: inline-flex; flex: none; align-items: center; padding: 0 5px; border-left: 0.5px solid var(--dsw-alias-border-l3); color: var(--dsw-alias-brand-primary); }
 .dt-chip-problem, .dt-chip-problem .dt-chip-label { color: var(--dsw-alias-state-error-primary); }
 .dt-cards { gap: 8px; }
 .dt-att .dt-inline-link { font-size: 13px; font-weight: 500; }
@@ -326,8 +326,9 @@ div.dt-preview-head { color: var(--dsw-alias-label-secondary); }
 .dt-ticket-stage { align-self: stretch; padding-top: 1px; border-right: 0.5px solid var(--dsw-alias-border-l3); }
 .dt-ticket-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .dt-ticket-body .dt-row-title .dt-open { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dt-ticket-meta { flex-wrap: nowrap; overflow: hidden; white-space: nowrap; }
-.dt-ticket-meta .dt-chip { flex: none; }
+.dt-ticket-meta { flex-wrap: wrap; overflow: hidden; white-space: normal; }
+.dt-ticket-meta .dt-chip { flex: 0 1 auto; min-width: 0; max-width: 100%; }
+.dt-ticket-meta > time { flex: none; }
 .dt-ticket-note { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--dsw-alias-label-primary); }
 .dt-ticket-note-error { color: var(--dsw-alias-state-error-primary); }
 .dt-ticket-actions { position: relative; z-index: 1; display: flex; flex-wrap: wrap; gap: 8px; min-height: 30px; margin-top: 2px; }
@@ -336,6 +337,8 @@ div.dt-preview-head { color: var(--dsw-alias-label-secondary); }
 .dt-ticket-actions > *, .dt-row-buttons > *, .dt-row-actions > * { pointer-events: auto; }
 .dt-line { min-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dt-row-meta.dt-line { flex-wrap: nowrap; }
+.dt-row-meta.dt-line > * { min-width: 0; }
+.dt-row-meta.dt-line > time { flex: none; }
 .dt-line-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dt-error-text { color: var(--dsw-alias-state-error-primary); }
 .dt-stage { display: inline-flex; align-items: flex-start; gap: 5px; font-size: 12px; line-height: 18px; font-weight: 500; color: var(--dsw-alias-label-secondary); }

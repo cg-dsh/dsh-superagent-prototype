@@ -92,11 +92,11 @@ export async function setIssuesStatus(commands: Commands, issues: readonly numbe
   for (const issue of issues) {
     try {
       await setIssueStatus(commands, issue, status)
-      lines.push(`#${issue}: ${status.name}`)
+      lines.push(`Issue: ${status.name}`)
     } catch (error) {
       if (statusTargetGone(error)) gone = true
       else failed = true
-      lines.push(`#${issue}: ${status.name} failed: ${failureMessage(error)}`)
+      lines.push(`Issue: ${status.name} failed: ${failureMessage(error)}`)
     }
   }
   return { lines, ok: !gone && !failed, gone, failed }

@@ -548,7 +548,7 @@ it('removes a project-status fact left by the broken GraphQL path once, and leav
   const fact = (value: string, problem = false) => ({ label: { zh: '项目状态', en: 'Project status' }, value, ...problem ? { problem: true } : {} })
   const stale = fact('failed: gh: Not Found (HTTP 404)', true)
   const serverError = fact('failed: gh: Server Error (HTTP 500)', true)
-  const moved = fact('#12 [Roadmap]: Backlog -> Testing/Waiting for test')
+  const moved = fact('Project: Backlog → Testing/Waiting for test')
   const db = new DatabaseSync(path)
   db.prepare('DELETE FROM kv WHERE key = ?').run(KV.maintenance.staleStatusFacts)
   const status = fact('#12: In review')
