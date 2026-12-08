@@ -37,12 +37,15 @@ export type StatusOption = z.infer<typeof Option>
 export type StatusField = z.infer<typeof Field>
 type FieldValues = z.infer<typeof FieldValue>[]
 
+/** The finished word a column name contains, such as `done` in "Done"; a move must never leave such a place for testing. */
+export const finishedWord = (name: string): string | undefined => FINISHED.find(word => name.toLowerCase().includes(word))
+
 /** Ranks a column name for the hint; 0 means it is not a candidate. */
 export function scoreOption(name: string, hint: string): number {
   const lower = name.toLowerCase()
   const wanted = hint.toLowerCase()
   if (!wanted) return 0
-  const finished = FINISHED.find(word => lower.includes(word))
+  const finished = finishedWord(name)
   // A column that means finished is only eligible when the hint itself names that state.
   if (finished && !wanted.includes(finished)) return 0
   if (lower === wanted) return 100
@@ -125,6 +128,11 @@ export async function moveIssuesToStatus(commands: Commands, repository: string,
       const current = statusFieldOf(item.fieldValues.nodes)
         ? item.fieldValues.nodes.find(value => value.field?.id === field.id)?.name ?? undefined
         : undefined
+      // A finished place is never left for testing: a merge or an approval must not resurrect Done work.
+      if (current && finishedWord(current)) {
+        lines.push(`Project: already ${current}`)
+        continue
+      }
       if (current === option.name) {
         lines.push(`Project: already ${option.name}`)
         continue

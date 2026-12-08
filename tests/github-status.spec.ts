@@ -61,8 +61,11 @@ const items = (options: { id: string; name: string }[], current: string) => ({ d
 ] } } } } })
 const ACCEPT_COLUMNS = [{ id: 'backlog', name: 'Backlog' }, { id: 'progress', name: 'In Progress' }]
 const TEST_COLUMNS = [{ id: 'backlog', name: 'Backlog' }, { id: 'testing', name: 'Testing/Waiting for test' }]
-/** Answers the project item query with `project`, and every other call with an empty object. */
+/** What the Issue status read answers for an open Issue. */
+const OPEN_ISSUE = { state: 'open', status: { name: 'In progress', category: 'started' } }
+/** Answers the project item query with `project`, an Issue read with an open Issue, and every other call with an empty object. */
 const project = (project: unknown) => (path: string, args: string[]) => {
+  if (/\/issues\/\d+$/.test(path) && !args.includes('PATCH')) return OPEN_ISSUE
   if (path !== 'graphql' && !path.endsWith('/graphql')) return {}
   const query = args.find(arg => arg.startsWith('query=')) ?? ''
   return query.includes('projectItems') ? project : {}
@@ -83,7 +86,7 @@ describe('accepting a Ticket from a GitHub Issue', () => {
     const calls = stub(project(items(ACCEPT_COLUMNS, 'Backlog')))
     const { ctx, described } = context(issueTrigger('12', 12))
     await acceptedTask(ctx, ticketFor('12'))
-    expect(calls.find(args => args[1] === 'repos/acme/widgets/issues/12'))
+    expect(calls.find(args => args[1] === 'repos/acme/widgets/issues/12' && args.includes('PATCH')))
       .toEqual(['api', 'repos/acme/widgets/issues/12', '--method', 'PATCH', '-f', 'status=In progress'])
     const read = calls.find(args => args[1] === 'graphql' && args.join(' ').includes('projectItems'))
     expect(read?.join(' ')).toContain('owner=acme')
@@ -100,7 +103,7 @@ describe('accepting a Ticket from a GitHub Issue', () => {
     const calls = stub(project(items(ACCEPT_COLUMNS, 'Backlog')))
     const { ctx, described } = context(issueTrigger('acme/other#7', 7))
     await acceptedTask(ctx, ticketFor('acme/other#7'))
-    expect(calls.find(args => args[1] === 'repos/acme/other/issues/7'))
+    expect(calls.find(args => args[1] === 'repos/acme/other/issues/7' && args.includes('PATCH')))
       .toEqual(['api', 'repos/acme/other/issues/7', '--method', 'PATCH', '-f', 'status=In progress'])
     expect(calls.some(args => args[1] === 'repos/acme/widgets/issues/7')).toBe(false)
     const read = calls.find(args => args[1] === 'graphql' && args.join(' ').includes('projectItems'))
@@ -124,7 +127,7 @@ describe('the Issue status of a merged PR', () => {
     const calls = stub(project(items(TEST_COLUMNS, 'Backlog')))
     const { ctx, described } = context(undefined)
     await moveToStatus(ctx, 'github:42', [{ number: 12, repository: 'acme/widgets' }])
-    expect(calls.find(args => args[1] === 'repos/acme/widgets/issues/12'))
+    expect(calls.find(args => args[1] === 'repos/acme/widgets/issues/12' && args.includes('PATCH')))
       .toEqual(['api', 'repos/acme/widgets/issues/12', '--method', 'PATCH', '-f', 'status=In review'])
     const read = calls.find(args => args[1] === 'graphql' && args.join(' ').includes('projectItems'))
     expect(read?.join(' ')).toContain('owner=acme')
@@ -137,7 +140,7 @@ describe('the Issue status of a merged PR', () => {
 
   it('records a retryable status failure as a problem fact and still moves the project item', async () => {
     const calls = stub((path, args) => {
-      if (path === 'repos/acme/widgets/issues/12') throw new CliError('Server Error', 500)
+      if (path === 'repos/acme/widgets/issues/12' && args.includes('PATCH')) throw new CliError('Server Error', 500)
       return project(items(TEST_COLUMNS, 'Backlog'))(path, args)
     })
     const { ctx, described } = context(undefined)
@@ -152,7 +155,7 @@ describe('the Issue status of a merged PR', () => {
   it('states a gone Issue as Merged, without a problem mark, and still writes its status', async () => {
     stub((path, args) => {
       if (path === 'graphql') throw new CliError('Not Found', 404)
-      return {}
+      return project(items(TEST_COLUMNS, 'Backlog'))(path, args)
     })
     const { ctx, described } = context(undefined)
     await moveToStatus(ctx, 'github:42', [{ number: 12, repository: 'acme/widgets' }])
@@ -163,7 +166,10 @@ describe('the Issue status of a merged PR', () => {
   })
 
   it('still marks a retryable project failure as a problem', async () => {
-    stub(path => { if (path === 'graphql') throw new CliError('Server Error', 500) })
+    stub((path, args) => {
+      if (path === 'graphql') throw new CliError('Server Error', 500)
+      return project(items(TEST_COLUMNS, 'Backlog'))(path, args)
+    })
     const { ctx, described } = context(undefined)
     await moveToStatus(ctx, 'github:42', [{ number: 12, repository: 'acme/widgets' }])
     expect(factsAt(described, 'github:42').projectStatus).toMatchObject({ problem: true, value: expect.stringContaining('Server Error') })
@@ -181,14 +187,43 @@ describe('the Issue status of a merged PR', () => {
     // The mutation addresses the item the scoped read returned, so it never falls back to the primary repository either.
     expect(calls.find(args => args[1] === 'graphql' && args.join(' ').includes('updateProjectV2ItemFieldValue'))?.join(' '))
       .toContain('item=item-1')
-    expect(calls.find(args => args[1] === 'repos/acme/other/issues/7'))
+    expect(calls.find(args => args[1] === 'repos/acme/other/issues/7' && args.includes('PATCH')))
       .toEqual(['api', 'repos/acme/other/issues/7', '--method', 'PATCH', '-f', 'status=In review'])
     expect(calls.some(args => args[1] === 'repos/acme/widgets/issues/7')).toBe(false)
     expect(factsAt(described, 'github:acme/other#1523').issueStatus).toMatchObject({ value: 'Issue: In review' })
   })
 
+  it('never moves an Issue backwards out of a finished column, by merge either', async () => {
+    const calls = stub(project(items(TEST_COLUMNS, 'Done')))
+    const { ctx, described } = context(undefined)
+    await moveToStatus(ctx, 'github:42', [{ number: 12, repository: 'acme/widgets' }])
+    expect(calls.some(args => args.join(' ').includes('updateProjectV2ItemFieldValue'))).toBe(false)
+    expect(factsAt(described, 'github:42').projectStatus).toEqual(expect.objectContaining({ value: 'Project: already Done' }))
+    expect(factsAt(described, 'github:42').projectStatus).not.toHaveProperty('problem')
+    // The Issue's own status is independent and still goes to In review.
+    expect(factsAt(described, 'github:42').issueStatus).toMatchObject({ value: 'Issue: In review' })
+  })
+
+  it('leaves a finished Issue status alone, and moves one already in the test column as a no-op', async () => {
+    const calls = stub((path, args) => {
+      if (/\/issues\/12$/.test(path) && !args.includes('PATCH')) {
+        return { state: 'closed', status: { name: 'Done', category: 'completed' } }
+      }
+      return project(items(TEST_COLUMNS, 'Testing/Waiting for test'))(path, args)
+    })
+    const { ctx, described } = context(undefined)
+    await moveToStatus(ctx, 'github:42', [{ number: 12, repository: 'acme/widgets' }])
+    expect(calls.some(args => args.includes('PATCH'))).toBe(false)
+    expect(factsAt(described, 'github:42').projectStatus).toMatchObject({ value: 'Project: already Testing/Waiting for test' })
+    expect(factsAt(described, 'github:42').issueStatus).toMatchObject({ value: 'Issue: already Done' })
+    expect(factsAt(described, 'github:42').issueStatus).not.toHaveProperty('problem')
+  })
+
   it('keeps writing the other Issues when one status write fails, without throwing', async () => {
-    stub(path => { if (path === 'repos/acme/widgets/issues/7') throw new Error('nope') })
+    stub(path => {
+      if (path === 'repos/acme/widgets/issues/7') throw new Error('nope')
+      return OPEN_ISSUE
+    })
     const written = await setIssuesStatus(commands('acme/widgets'), [7, 8], planningStatus(ISSUE_STATUS_IN_REVIEW))
     expect(written).toEqual({ ok: false, gone: false, failed: true, lines: ['Issue: In review failed: nope', 'Issue: In review'] })
   })

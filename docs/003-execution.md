@@ -99,6 +99,8 @@ A human's approval of a pull request moves the Issues its Tickets cover to the t
 
 The planning statuses are the same in every repository and their ids are stable, so the Source carries them as a constant table instead of reading each repository's list. Every Issue moves in the repository its own thread names, never the primary repository by substitution: the accept write derives its repository from the Ticket's origin thread, and the merge write from each Issue's channel thread, while its facts go on the pull request's Thread.
 
+Finished places are never moved backwards: an Issue whose board column means done, passed, closed or released — or whose own status category is completed or not planned, or whose state is closed — is left where it is by a merge or an approval, with a neutral `Project: already <column>` or `Issue: already <name>` fact, because finished work must not return to testing.
+
 The accept write starts after the accept commits. Both writes are best effort and never fail the accept or the merge: a result becomes a fact on the Thread. A failure retrying could fix is marked `problem: true`; a 404 or 410 means the Issue or its project item is gone and settles quietly, reading `Merged` for a merged pull request (or `Not found on GitHub` otherwise).
 
 An earlier build addressed GraphQL at the wrong path, so every project move failed and left `failed: … Not Found (HTTP 404)` project-status facts on Threads. A one-time repair clears exactly those facts when the state directory first opens this version, guarded by a durable KV marker so it runs once; real failures and successful values stay, and a Thread without the fact simply shows no project status until the next move writes one.

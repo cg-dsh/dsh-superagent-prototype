@@ -63,8 +63,11 @@ const projectItem = (args: string[]) => {
       options: [{ id: 'backlog', name: 'Backlog' }, { id: 'testing', name: 'Testing/Waiting for test' }] } }] } }] } } } } }
 }
 let current = 'Backlog'
-/** Answers a project item read with the current column, and a status PATCH with an empty object. */
+/** What the Issue status read answers for an open Issue. */
+const OPEN_ISSUE = { state: 'open', status: { name: 'In progress', category: 'started' } }
+/** Answers a project item read with the current column, an Issue read as open, and a status PATCH with an empty object. */
 const board = (path: string, args: string[]) => {
+  if (/\/issues\/\d+$/.test(path) && !args.includes('PATCH')) return OPEN_ISSUE
   if (path !== 'graphql') return {}
   const query = args.find(arg => arg.startsWith('query=')) ?? ''
   return query.includes('projectItems') ? projectItem(args) : {}
@@ -124,7 +127,8 @@ it('skips a followed Issue GitHub no longer has, without a problem fact, and mov
   current = 'Backlog'
   stub((path, args) => {
     if (path === 'graphql' && args.join(' ').includes('n=1589')) throw new CliError('Not Found', 404)
-    if (path === 'repos/acme/other/issues/1589' && args.includes('PATCH')) throw new CliError('Not Found', 404)
+    // The Issue read and its status write are gone too.
+    if (path === 'repos/acme/other/issues/1589') throw new CliError('Not Found', 404)
     return board(path, args)
   })
   const { ctx, described } = context([ticket(['github:acme/other#42', 'github:acme/other#1557', 'github:acme/other#1589'])])
@@ -133,6 +137,43 @@ it('skips a followed Issue GitHub no longer has, without a problem fact, and mov
   expect(factsAt(described, 'github:acme/other#42').issueStatus).toMatchObject({ value: 'Not found on GitHub' })
   expect(factsAt(described, 'github:acme/other#42').projectStatus).not.toHaveProperty('problem')
   expect(factsAt(described, 'github:acme/other#42').issueStatus).not.toHaveProperty('problem')
+})
+
+it('never moves an Issue backwards out of Done, by approval either, and still states the open Issue In review', async () => {
+  current = 'Done'
+  const calls = stub(board)
+  const { ctx, described } = context([ticket(['github:acme/other#42', 'github:acme/other#1557'])])
+  await approvePull(ctx, ref, 4)
+  expect(calls.some(args => args.join(' ').includes('updateProjectV2ItemFieldValue'))).toBe(false)
+  expect(factsAt(described, 'github:acme/other#42').projectStatus).toEqual(expect.objectContaining({ value: 'Project: already Done' }))
+  expect(factsAt(described, 'github:acme/other#42').projectStatus).not.toHaveProperty('problem')
+  expect(factsAt(described, 'github:acme/other#42').issueStatus).toMatchObject({ value: 'Issue: In review' })
+})
+
+it('leaves a finished Issue status alone on approval, and still moves an Issue with no project item', async () => {
+  current = 'Backlog'
+  const finished = stub((path, args) => {
+    if (path === 'repos/acme/other/issues/1557' && !args.includes('PATCH')) return { state: 'closed', status: { name: 'Done', category: 'completed' } }
+    return board(path, args)
+  })
+  const one = context([ticket(['github:acme/other#42', 'github:acme/other#1557'])])
+  await approvePull(one.ctx, ref, 4)
+  expect(finished.some(args => args.includes('PATCH'))).toBe(false)
+  expect(factsAt(one.described, 'github:acme/other#42').issueStatus).toMatchObject({ value: 'Issue: already Done' })
+  expect(factsAt(one.described, 'github:acme/other#42').issueStatus).not.toHaveProperty('problem')
+  vi.restoreAllMocks()
+  // An Issue with no project item is not finished, so it still receives its status.
+  const calls = stub((path, args) => {
+    if (path === 'graphql' && args.join(' ').includes('projectItems')) {
+      return { data: { repository: { issue: { projectItems: { nodes: [] } } } } }
+    }
+    return board(path, args)
+  })
+  const two = context([ticket(['github:acme/other#42', 'github:acme/other#1559'])])
+  await approvePull(two.ctx, ref, 4)
+  expect(calls.some(args => args[1] === 'repos/acme/other/issues/1559' && args.includes('PATCH'))).toBe(true)
+  expect(factsAt(two.described, 'github:acme/other#42').projectStatus).toMatchObject({ value: 'Project: not on a project' })
+  expect(factsAt(two.described, 'github:acme/other#42').issueStatus).toMatchObject({ value: 'Issue: In review' })
 })
 
 it('does nothing when projectStatus names no column', async () => {

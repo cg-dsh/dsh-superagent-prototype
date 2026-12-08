@@ -51,6 +51,12 @@ export interface StatusWrite {
   readonly failed: boolean
 }
 
+const IssueState = z.looseObject({ state: z.string(),
+  status: z.looseObject({ name: z.string(), category: z.string() }).nullish() })
+/** True when an Issue's own state is finished: closed, or its status category is completed or not planned. */
+const finishedIssue = (issue: z.infer<typeof IssueState>): boolean => issue.state === 'closed'
+  || issue.status?.category === 'completed' || issue.status?.category === 'not_planned'
+
 export const failureMessage = (error: unknown): string => error instanceof Error ? error.message : String(error)
 /** True when GitHub says the target is settled: 404 (missing or transferred) or 410 (deleted), never a retryable failure. */
 export const statusTargetGone = (error: unknown): boolean => error instanceof CliError && (error.code === 404 || error.code === 410)
@@ -91,6 +97,13 @@ export async function setIssuesStatus(commands: Commands, issues: readonly numbe
   let failed = false
   for (const issue of issues) {
     try {
+      // Read the Issue first: a finished Issue must not be pulled back to In review either. The board guard and this one
+      // are independent, because a project column and the Issue's own status need not agree.
+      const current = await commands.api(IssueState, `issues/${issue}`)
+      if (finishedIssue(current)) {
+        lines.push(`Issue: already ${current.status?.name ?? current.state}`)
+        continue
+      }
       await setIssueStatus(commands, issue, status)
       lines.push(`Issue: ${status.name}`)
     } catch (error) {

@@ -475,7 +475,8 @@ it('treats GitHub comments through the same gate: mentions by members are explic
 it('states an accepted GitHub Issue in progress and moves its project item when the Ticket is created', async () => {
   // The accept-time write is remote, so the fake CLI answers the project item read (no item) and the status PATCH.
   vi.mocked(Commands.prototype.gh).mockImplementation(async args => args[1] === 'graphql'
-    ? { data: { repository: { issue: { projectItems: { nodes: [] } } } } } : {})
+    ? { data: { repository: { issue: { projectItems: { nodes: [] } } } } }
+    : args[1]?.endsWith('/issues/12') ? { state: 'open', status: { name: 'Backlog', category: 'backlog' } } : {})
   const issue = { id: 1012, number: 12, title: 'Login fails', body: '@agent-bot please fix the login', state: 'open',
     created_at: '2026-09-09T00:00:00Z', html_url: 'https://github.com/acme/widgets/issues/12', user: { login: 'alice', type: 'User' } }
   const trigger = issueTrigger(issue, 'agent-bot', '12')
