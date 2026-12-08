@@ -4,11 +4,12 @@ import { key, liveTicket, type Follow, type OutboundMessage, type ThreadFact, ty
 import type { Deployment } from '../deployment.ts'
 import { sameName } from '../infra/text.ts'
 import type { SourceContext } from './host.ts'
-import { githubPage, SOURCE, UserSchema } from './github-trigger.ts'
-import { githubThreadId, githubThreadKey, pullNumberFromThread, sameRepository, threadRepository } from './github-thread.ts'
+import { githubPage, SOURCE, UserSchema, type PullRef } from './github-trigger.ts'
+import { githubThreadId, githubThreadKey, pullNumberFromThread, sameRepository, threadNumber, threadRepository } from './github-thread.ts'
 import { moveIssuesToStatus } from './github-projects.ts'
-import { commandsFor, failureMessage, ISSUE_STATUS_IN_REVIEW, issueStatusFact, planningStatus, projectStatusFact, setIssuesStatus, statusTargetGone, type IssueRef } from './github-status.ts'
+import { commandsFor, failureMessage, ISSUE_STATUS_IN_REVIEW, issueStatusFact, planningStatus, projectStatusFact, setIssuesStatus, statusTargetGone, statusWriteFact, type IssueRef } from './github-status.ts'
 import type { GithubConfig } from './github.ts'
+import { KV } from '../kv.ts'
 
 /** A pull request as GitHub returns it, exported so a poll can keep its last read and reuse it when GitHub answers 304. */
 export const PullSchema = z.looseObject({
@@ -171,6 +172,67 @@ export async function moveToStatus(ctx: SourceContext, thread: string, issues: r
   if (wroteFailed) ctx.threads.describe(thread, { facts: { issueStatus: issueStatusFact(`failed: ${writtenLines.join('; ')}`, true) } })
   else if (wroteGone) ctx.threads.describe(thread, { facts: { issueStatus: issueStatusFact('Merged') } })
   else if (writtenLines.length) ctx.threads.describe(thread, { facts: { issueStatus: issueStatusFact(writtenLines.join('; ')) } })
+}
+/**
+ * Moves every Issue the Tickets following an approved pull request cover to the test column and states them In review,
+ * without waiting for the merge. The rule is the same as a merge — `projectStatus` chooses the column — and the facts go on
+ * the PR's Thread. A review is acted on once: its marker is keyed by the PR thread and the review id, so notifications
+ * re-read within the lag window move nothing again. A followed Issue GitHub no longer has is skipped as gone.
+ */
+export async function approvePull(ctx: SourceContext, ref: PullRef, reviewId: number): Promise<void> {
+  const hint = (ctx.config<GithubConfig>(SOURCE)?.projectStatus ?? '').trim()
+  // No board move is configured: there is nothing to do on approval.
+  if (!hint) return
+  const primary = ctx.deployment.repository
+  const thread = ref.thread ?? String(ref.number)
+  const marker = KV.github.approval(thread, reviewId)
+  if (ctx.state.get(marker) === true) return
+  const repository = threadRepository(thread, primary)
+  const tickets = ctx.tickets.open().filter(ticket => (ticket.follows ?? []).some(follow => follow.thread === `${SOURCE}:${thread}`))
+  // Every Issue the Tickets cover: their followed Issue Threads, plus the Issues their Channels name, deduplicated and
+  // without the PR itself. The PR's own repository scopes the move, as a merge's does.
+  const numbers = new Set<number>()
+  for (const ticket of tickets) {
+    for (const follow of ticket.follows ?? []) {
+      const id = follow.thread.startsWith(`${SOURCE}:`) ? follow.thread.slice(SOURCE.length + 1) : follow.thread
+      if (id === thread || id.startsWith('ci:')) continue
+      const number = threadNumber(id)
+      if (Number.isFinite(number) && number > 0 && number !== ref.number) numbers.add(number)
+    }
+    for (const issue of issueRefsOf(ticket, primary)) if (issue.number !== ref.number) numbers.add(issue.number)
+  }
+  if (!numbers.size) {
+    ctx.state.set(marker, true)
+    return
+  }
+  const commands = commandsFor(ctx, repository)
+  const key = githubThreadKey(repository, ref.number, primary)
+  const lines: string[] = []
+  let gone = false
+  let failed: string | undefined
+  for (const number of numbers) {
+    try {
+      const moved = await moveIssuesToStatus(commands, repository, [number], hint)
+      lines.push(...moved.lines)
+      if (!moved.ok) failed ??= moved.lines.join('; ')
+    } catch (error) {
+      // GitHub no longer has the Issue: one gone Issue does not keep the others off the board.
+      if (statusTargetGone(error)) gone = true
+      else failed ??= failureMessage(error)
+    }
+  }
+  // A retryable failure is a problem; a gone Issue is not, and a real move keeps its short lines.
+  if (failed) ctx.threads.describe(key, { facts: { projectStatus: projectStatusFact(`failed: ${failed}`, true) } })
+  else if (gone) ctx.threads.describe(key, { facts: { projectStatus: projectStatusFact('Not found on GitHub') } })
+  else if (lines.length) ctx.threads.describe(key, { facts: { projectStatus: projectStatusFact(lines.join('; ')) } })
+  try {
+    const written = await setIssuesStatus(commands, [...numbers], planningStatus(ISSUE_STATUS_IN_REVIEW))
+    if (written.lines.length) ctx.threads.describe(key, { facts: { issueStatus: statusWriteFact(issueStatusFact, written) } })
+  } catch (error) {
+    ctx.threads.describe(key, { facts: { issueStatus: statusTargetGone(error) ? issueStatusFact('Not found on GitHub')
+      : issueStatusFact(`failed: ${failureMessage(error)}`, true) } })
+  }
+  ctx.state.set(marker, true)
 }
 /**
  * Builds idempotent outbound notices for IM conversations when a ticket ends with its PR (selecting the last-closed PR it

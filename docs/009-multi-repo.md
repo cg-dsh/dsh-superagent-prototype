@@ -44,6 +44,10 @@ Decision: **one GitHub source, several repositories** (option B), because the ag
   thread names, with the facts on the pull request's Thread. The project GraphQL query carries that repository as its
   `owner`/`name` variables, and the status `PATCH` resolves under it. A 404 or 410 settles as a neutral fact instead of a
   problem.
+- **A human approval moves the board too**: an `APPROVED` review by someone other than the agent on a pull request a
+  Ticket follows moves every Issue that Ticket covers — its followed Issue Threads as well as its Channel Issues,
+  deduplicated — in the pull request's repository, with the facts on the pull request's Thread. A `github-approval:<thread>:<review id>`
+  marker makes each review act once, and a later merge is idempotent.
 
 ## The layer beneath: every read is scoped to one repository
 
@@ -93,6 +97,7 @@ independent view of what it owes.
 | the Execution environment | the Ticket's originating thread |
 | accept-time Issue status and project move (`acceptedTask`) | the Issue of the Ticket's origin Trigger, through `issueTarget` |
 | merge-time project move and Issue status (`moveToStatus`) | each Issue's channel thread, with the facts on the pull request's thread |
+| approval-time project move and Issue status (`approvePull`) | the pull request's thread, with every Issue its Tickets follow or channel |
 
 ## Per-Ticket reconciliation: the ladder
 

@@ -6,11 +6,11 @@ import { GithubAccountsSchema } from '../deployment.ts'
 import { CliError, validItems, type Tally } from '../infra/commands.ts'
 import { CheckRunPageSchema, ciCounts, ciFact, ciFailures, ciSnapshot, ciSummary, checkRunPages, commitStatusPages,
   githubThreadContext, pullChecks, type CheckRunPage, type CiSnapshot } from './github-read.ts'
-import { branchCiTrigger, ciTrigger, commentTrigger, CommentSchema, githubAddress, issueTrigger, IssueSchema, pullTrigger, SOURCE }
+import { approvedReview, branchCiTrigger, ciTrigger, commentTrigger, CommentSchema, githubAddress, issueTrigger, IssueSchema, pullTrigger, SOURCE }
   from './github-trigger.ts'
 import { githubLink, sendGithub } from './github-channel.ts'
 import type { GithubComment, PullRef } from './github-trigger.ts'
-import { observePull, pullRefsOf, PullSchema, pullsOf, readPull, ticketRepository, type Pull } from './github-pull.ts'
+import { approvePull, observePull, pullRefsOf, PullSchema, pullsOf, readPull, ticketRepository, type Pull } from './github-pull.ts'
 import { health, sourceContext, type Health, type SourceContext } from './host.ts'
 import { KV, type Key } from '../kv.ts'
 import { cursorAt, eachLimit, pause, POLL_CONCURRENCY, POLL_HORIZON_MS, pollThreads as pollEach } from './poll.ts'
@@ -67,7 +67,7 @@ export const githubKind: SourceKind<GithubConfig> = {
     { key: 'observeCi', type: 'switch', label: { zh: '接收默认分支的 CI', en: 'Receive the default branch\'s CI' },
       hint: { zh: '打开后，默认分支的 CI 失败和恢复会收到，由策略的接收表决定是否成为候选。', en: 'Failures of the default branch\'s CI, and its recovery, are received, and the Policy\'s admission table decides whether they become candidates.' } },
     { key: 'projectStatus', type: 'text', advanced: true, label: { zh: '合并后移动到的项目状态', en: 'Project column after a merge' },
-      hint: { zh: 'PR 合并后，把它的 Issue 移动到这个名称最接近的项目列；留空则不移动。按项目实际提供的列表选择，不会选择“已完成”“通过”一类的列。Issue 状态同时设为 In review。', en: 'After a PR merges, move its Issues to the project column whose name best matches this; empty disables it. The column is chosen from what each project offers, and a finished or passed column is never chosen. The Issue status is also set to In review.' } },
+      hint: { zh: 'PR 合并或人工批准后，把它的 Issue 移动到这个名称最接近的项目列；留空则不移动。按项目实际提供的列表选择，不会选择“已完成”“通过”一类的列。Issue 状态同时设为 In review。', en: 'After a PR merges or a person approves it, move its Issues to the project column whose name best matches this; empty disables it. The column is chosen from what each project offers, and a finished or passed column is never chosen. The Issue status is also set to In review.' } },
     { key: 'projectStatusInProgress', type: 'text', advanced: true, label: { zh: '接下任务时移动到的项目状态', en: 'Project column when a task is accepted' },
       hint: { zh: '从 GitHub Issue 接下工单时，把它的 Issue 移动到这个名称最接近的项目列；留空则不移动。Issue 状态总是设为 In progress。', en: 'When a Ticket is accepted from a GitHub Issue, move it to the project column whose name best matches this; empty disables it. The Issue status is always set to In progress.' } }],
   // What the Source observes across the repository it receives in full; elsewhere, only what addresses the agent.
@@ -584,6 +584,8 @@ async function intakeComments(ctx: SourceContext, ref: PullRef, since: string, r
       // A review decision without a body still reaches the ticket: a worker may be waiting for that approval.
       const trigger = commentTrigger(comment, ref, kind, login)
       if (trigger.text) await ctx.receive(trigger)
+      // A human's approval moves the Issues its Tickets cover to the test column now, without waiting for the merge.
+      if (approvedReview(comment, kind, trigger.human)) await approvePull(ctx, ref, comment.id)
     }
   }
 }

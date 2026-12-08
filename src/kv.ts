@@ -65,6 +65,8 @@ export const KV = {
     conditional: family<{ value: unknown; etag?: string; lastModified?: string }, [resource: string, thread: string]>('github-conditional:'),
     /** A Ticket's reconciliation ladder: when it last ran, when the Ticket was last active, and what it observed. */
     reconcile: family<ReconcileSchedule, [ticketId: string]>('github-reconcile:'),
+    /** One marker per review already acted on, keyed by the PR thread and the review id, so a re-read moves the board once. */
+    approval: family<true, [thread: string, review: number]>('github-approval:'),
     /** When the comment sweep last ran; the primary repository keeps the `github-thread-sweep` key. */
     threadSweep: family<string, [repository: string, primary: string]>('github-thread-sweep',
       (repository, primary) => repository.trim().toLowerCase() === primary.trim().toLowerCase() ? '' : `:${repository}`) },

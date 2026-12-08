@@ -545,6 +545,23 @@ describe('github source', () => {
     expect(h.receive.mock.calls[0]![0]).toMatchObject({ actor: { id: 'carol' }, text: 'APPROVED review of commit abc123', meta: { kind: 'review' } })
     h.store.close()
   })
+  it('moves the Issues a followed PR covers when a human approves it, from the review poll', async () => {
+    const h = host()
+    h.store.tickets.save({ ...openTicket('t1'), follows: [{ thread: 'github:7', own: true }, { thread: 'github:12', own: false }] })
+    h.store.threads.save({ key: 'github:7', ref: { source: 'github', id: '7' }, createdAt: '2026-09-01T00:00:00Z',
+      lastAt: new Date().toISOString(), subscriptions: ['t1'], correlated: [], pending: [], meta: { number: 7, isPr: true,
+      title: 'Fix the margin' } })
+    const reads = github(h, { 'pulls/7': openPull(7), 'pulls/7/reviews': [
+      { id: 4, state: 'APPROVED', commit_id: 'abc123', user: { login: 'carol', type: 'User' }, submitted_at: '2026-09-02T00:00:00Z' },
+    ] })
+    await pollGithubThreads(h)
+    // The approval read the board and the followed Issue #12, and marked this review done.
+    expect(bare(reads)).toEqual(expect.arrayContaining(['pulls/7/reviews', 'graphql', 'issues/12']))
+    expect(h.store.get(KV.github.approval('7', 4))).toBe(true)
+    expect(h.store.threads.get('github:7')!.meta.facts).toMatchObject({
+      projectStatus: { value: 'Not found on GitHub' }, issueStatus: { value: 'Not found on GitHub' } })
+    h.store.close()
+  })
   it('reads each PR once per round and takes its end, auto-merge and CI from that read', async () => {
     const h = host()
     h.store.tickets.save({ ...openTicket('t9'), ...pulled(9) })
