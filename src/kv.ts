@@ -69,6 +69,8 @@ export const KV = {
     approval: family<true, [thread: string, review: number]>('github-approval:'),
     /** One marker per pull request and Issue already related, keyed by the PR thread and the Issue number. */
     relates: family<true, [thread: string, issue: number]>('github-relates:'),
+    /** One marker per Issue thread whose timeline was scanned for cross-referenced pull requests. */
+    relatesScan: family<true, [thread: string]>('github-relates-scan:'),
     /** When the comment sweep last ran; the primary repository keeps the `github-thread-sweep` key. */
     threadSweep: family<string, [repository: string, primary: string]>('github-thread-sweep',
       (repository, primary) => repository.trim().toLowerCase() === primary.trim().toLowerCase() ? '' : `:${repository}`) },

@@ -505,10 +505,11 @@ describe('github source', () => {
     const reads = github(h, {})
     ended(3 * day)
     await pollGithubThreads(h)
-    expect(bare(reads)).toEqual(['issues/7/comments'])
+    // The one-off relationship scan reads the Issue timeline first; the comment sweep follows it to the Thread.
+    expect(bare(reads)).toEqual(['issues/7/timeline', 'issues/7/comments'])
     ended(15 * day)
     await pollGithubThreads(h)
-    expect(bare(reads)).toEqual(['issues/7/comments'])
+    expect(bare(reads)).toEqual(['issues/7/timeline', 'issues/7/comments'])
     h.store.close()
   })
   it('polls a subscribed Thread while a live ticket follows it or its last Trigger is under two weeks old', async () => {
@@ -520,16 +521,82 @@ describe('github source', () => {
     const reads = github(h, {})
     thread(15 * day)
     await pollGithubThreads(h)
-    expect(reads).toEqual([])
+    // The relationship scan is a one-off per Issue thread, independent of the comment sweep's window.
+    expect(bare(reads)).toEqual(['issues/7/timeline'])
+    expect(h.store.get(KV.github.relatesScan('7'))).toBe(true)
     thread(13 * day)
     await pollGithubThreads(h)
-    expect(bare(reads)).toEqual(['issues/7/comments'])
+    expect(bare(reads)).toEqual(['issues/7/timeline', 'issues/7/comments'])
     // A live ticket keeps a quiet Thread polled.
     h.store.tickets.save(openTicket('t9'))
     thread(15 * day, ['t9'])
     await pollGithubThreads(h)
-    expect(bare(reads)).toEqual(['issues/7/comments', 'issues/7/comments'])
+    expect(bare(reads)).toEqual(['issues/7/timeline', 'issues/7/comments', 'issues/7/comments'])
     h.store.close()
+  })
+  it('relates the pull requests an Issue timeline cross-references, with no Ticket, once', async () => {
+    const h = host()
+    const day = 24 * 3600_000
+    const thread = (number: number) => h.store.threads.save({ key: `github:${number}`, ref: { source: 'github', id: String(number) },
+      createdAt: '2026-09-01T00:00:00Z', lastAt: new Date(Date.now() - day).toISOString(), subscriptions: ['t1'],
+      correlated: [], pending: [], meta: { number, isPr: false, title: `Issue ${number}` } })
+    thread(1617)
+    const crossReference = { event: 'cross-referenced', source: { issue: { number: 1558, id: 155800,
+      repository_url: 'https://api.github.com/repos/acme/widgets',
+      pull_request: { url: 'https://api.github.com/repos/acme/widgets/pulls/1558' } } } }
+    const issueOnly = { event: 'cross-referenced', source: { issue: { number: 1557, id: 155700,
+      repository_url: 'https://api.github.com/repos/acme/widgets', pull_request: null } } }
+    const reads = github(h, { 'issues/1617/timeline': [crossReference, issueOnly], 'issues/1617/comments': [],
+      'issues/1617/relates_to': [] })
+    await pollGithubThreads(h)
+    expect(bare(reads)).toEqual(expect.arrayContaining(['issues/1617/timeline', 'issues/1617/relates_to']))
+    const posts = vi.mocked(h.commands.run).mock.calls.map(([, args]) => args).filter(args => args.includes('POST'))
+    expect(posts).toEqual([['api', 'repos/acme/widgets/issues/1617/relates_to', '--method', 'POST', '-F', 'issue_id=155800']])
+    expect(h.store.get(KV.github.relatesScan('1617'))).toBe(true)
+    expect(h.store.get(KV.github.relates('1558', 1617))).toBe(true)
+    // The scan is one-off: a later poll reads no timeline for the thread.
+    const seen = reads.length
+    await pollGithubThreads(h)
+    expect(bare(reads).slice(seen)).not.toContain('issues/1617/timeline')
+    h.store.close()
+  })
+  it('scans at most three Issue timelines a round and stops re-reading them once marked', async () => {
+    const h = host()
+    const routes: Record<string, unknown> = {}
+    for (const number of [20, 21, 22, 23]) {
+      h.store.threads.save({ key: `github:${number}`, ref: { source: 'github', id: String(number) }, createdAt: '2026-09-01T00:00:00Z',
+        lastAt: new Date().toISOString(), subscriptions: ['t1'], correlated: [], pending: [], meta: { number, isPr: false, title: `Issue ${number}` } })
+      routes[`issues/${number}/timeline`] = []
+      routes[`issues/${number}/comments`] = []
+    }
+    const reads = github(h, routes)
+    await pollGithubThreads(h)
+    expect(bare(reads).filter(path => path?.endsWith('/timeline'))).toHaveLength(3)
+    const done = [20, 21, 22, 23].filter(number => h.store.get(KV.github.relatesScan(String(number))) === true)
+    expect(done).toHaveLength(3)
+    // The next round scans the one that is left, and no marked thread is read again.
+    await pollGithubThreads(h)
+    expect([20, 21, 22, 23].every(number => h.store.get(KV.github.relatesScan(String(number))) === true)).toBe(true)
+    h.store.close()
+  })
+  it('does not fail a poll for a gone timeline, and posts nothing for an Issue without cross-referenced PRs', async () => {
+    const h = host()
+    h.store.threads.save({ key: 'github:30', ref: { source: 'github', id: '30' }, createdAt: '2026-09-01T00:00:00Z',
+      lastAt: new Date().toISOString(), subscriptions: ['t1'], correlated: [], pending: [], meta: { number: 30, isPr: false, title: 'Gone' } })
+    github(h, { 'issues/30/timeline': refused(404, 'Not Found'), 'issues/30/comments': [] })
+    await expect(pollGithubThreads(h)).resolves.toBeUndefined()
+    expect(h.store.get(KV.github.relatesScan('30'))).toBe(true)
+    expect(h.store.threads.get('github:30')!.meta.facts).toBeUndefined()
+    h.store.close()
+
+    const empty = host()
+    empty.store.threads.save({ key: 'github:31', ref: { source: 'github', id: '31' }, createdAt: '2026-09-01T00:00:00Z',
+      lastAt: new Date().toISOString(), subscriptions: ['t1'], correlated: [], pending: [], meta: { number: 31, isPr: false, title: 'Plain' } })
+    const calls = github(empty, { 'issues/31/timeline': [], 'issues/31/comments': [] })
+    await pollGithubThreads(empty)
+    expect(calls.filter(path => path.includes('relates_to'))).toEqual([])
+    expect(empty.store.get(KV.github.relatesScan('31'))).toBe(true)
+    empty.store.close()
   })
   it('takes in a review decision without a body and skips a plain review comment without one', async () => {
     const h = host()

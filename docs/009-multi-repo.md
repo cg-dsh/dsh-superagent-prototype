@@ -51,6 +51,9 @@ Decision: **one GitHub source, several repositories** (option B), because the ag
 - **A bound pull request relates to the Issues it covers**: its Ticket's followed Issue Threads and Channel Issues in the
   pull request's own repository are related to it once per pair, marked by `github-relates:<PR thread>:<issue>`, so the
   Issue sidebar shows the pull request; the list is read first and an existing relationship is left alone.
+- **An Issue timeline relates the pull requests it cross-references**: Issue Threads the Source polls are scanned once
+  each (`github-relates-scan:<issue thread>`, at most three a round), relating every cross-referenced pull request in the
+  same repository even when no Ticket exists; the per-pair marker above then keeps a later ticket path from duplicating it.
 
 ## The layer beneath: every read is scoped to one repository
 
@@ -102,6 +105,7 @@ independent view of what it owes.
 | merge-time project move and Issue status (`moveToStatus`) | each Issue's channel thread, with the facts on the pull request's thread |
 | approval-time project move and Issue status (`approvePull`) | the pull request's thread, with every Issue its Tickets follow or channel |
 | PR relationship (`relatePull`) | the pull request's own repository, with its Ticket's followed Issue Threads and Channel Issues in that repository |
+| Issue timeline relationship (`scanIssueRelations`) | the Issue thread's own repository, from its cross-referenced pull requests |
 
 ## Per-Ticket reconciliation: the ladder
 

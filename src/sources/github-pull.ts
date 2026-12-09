@@ -179,9 +179,34 @@ export async function moveToStatus(ctx: SourceContext, thread: string, issues: r
   else if (writtenLines.length) ctx.threads.describe(thread, { facts: { issueStatus: issueStatusFact(writtenLines.join('; ')) } })
 }
 const Relations = z.array(z.looseObject({ id: z.number() }))
-/** The fact a relationship result states on the PR's Thread; `problem` only for a failure a retry could fix. */
-const relatesFact = (value: string, problem = false): ThreadFact =>
+/** The fact a relationship result states on a Thread; `problem` only for a failure a retry could fix. */
+export const relatesFact = (value: string, problem = false): ThreadFact =>
   ({ label: { zh: '关联 Issue', en: 'Relates to' }, value, ...problem ? { problem: true as const } : {} })
+/** What relating one Issue to one PR left behind, when it was not already done. */
+export interface RelationOutcome { gone?: boolean; failure?: string }
+/**
+ * Relates one Issue to one pull request once: a KV marker per (PR thread, Issue number) makes the pair a no-op, the
+ * relationship is read first so one a person already made is left alone, and a failure comes back to the caller to state
+ * as a fact. The PR's internal `id` is what the body names, not its number.
+ */
+export async function relateIssueToPull(ctx: SourceContext, repository: string, issue: number,
+  pr: { number: number; id: number }): Promise<RelationOutcome | undefined> {
+  const marker = KV.github.relates(githubThreadId(repository, pr.number, ctx.deployment.repository), issue)
+  if (ctx.state.get(marker) === true) return undefined
+  try {
+    const commands = commandsFor(ctx, repository)
+    const relations = await commands.api(Relations, `issues/${issue}/relates_to`)
+    if (!relations.some(relation => relation.id === pr.id)) {
+      await commands.api(z.unknown(), `issues/${issue}/relates_to`, '--method', 'POST', '-F', `issue_id=${pr.id}`)
+    }
+    ctx.state.set(marker, true)
+    return undefined
+  } catch (error) {
+    // The attempt is done, whatever the answer was: re-polling must not post the same pair again.
+    ctx.state.set(marker, true)
+    return statusTargetGone(error) ? { gone: true } : { failure: failureMessage(error) }
+  }
+}
 /**
  * States GitHub's "relates to" relationship between a bound pull request and every Issue its Ticket covers: the followed
  * Issue Threads and Channel Issues in the PR's own repository, excluding the PR itself and `ci:` threads. It runs once per
@@ -209,25 +234,12 @@ export async function relatePull(ctx: SourceContext, ticketId: string, pr: Pull)
     if (issue.number !== pr.number && sameRepository(issue.repository, repository)) numbers.add(issue.number)
   }
   if (!numbers.size) return
-  const commands = commandsFor(ctx, repository)
   const failures: string[] = []
   let gone = false
   for (const number of numbers) {
-    const marker = KV.github.relates(prThread, number)
-    if (ctx.state.get(marker) === true) continue
-    try {
-      // Read first: a relationship a person already made is not posted again, so GitHub's duplicate answer never matters.
-      const relations = await commands.api(Relations, `issues/${number}/relates_to`)
-      if (!relations.some(relation => relation.id === pr.id)) {
-        await commands.api(z.unknown(), `issues/${number}/relates_to`, '--method', 'POST', '-F', `issue_id=${pr.id}`)
-      }
-      ctx.state.set(marker, true)
-    } catch (error) {
-      if (statusTargetGone(error)) gone = true
-      else failures.push(failureMessage(error))
-      // The attempt is done: re-polling must not post the same pair again, whatever the answer was.
-      ctx.state.set(marker, true)
-    }
+    const outcome = await relateIssueToPull(ctx, repository, number, { number: pr.number, id: pr.id })
+    if (outcome?.gone) gone = true
+    else if (outcome?.failure) failures.push(outcome.failure)
   }
   if (failures.length) ctx.threads.describe(thread, { facts: { relates: relatesFact(`failed: ${failures.join('; ')}`, true) } })
   else if (gone) ctx.threads.describe(thread, { facts: { relates: relatesFact('Not found on GitHub') } })
