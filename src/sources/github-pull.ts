@@ -13,6 +13,8 @@ import { KV } from '../kv.ts'
 
 /** A pull request as GitHub returns it, exported so a poll can keep its last read and reuse it when GitHub answers 304. */
 export const PullSchema = z.looseObject({
+  /** GitHub's internal issue id, which a relationship names instead of the number. */
+  id: z.number().optional(),
   title: z.string().optional(), state: z.string(), html_url: z.string(), user: UserSchema,
   body: z.string().nullish(), created_at: z.string().optional(),
   merged: z.boolean().optional(), merged_at: z.string().nullish(), closed_at: z.string().nullish(), auto_merge: z.unknown().optional(),
@@ -101,6 +103,9 @@ export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean
     const reopened = ticket?.follows?.some(item => item.thread === thread && item.closed)
     if (ticket && (reopened || pullThreadsOf(ticket, true).every(item => item === thread))) claimPull(ctx, ticket.id, pr)
   }
+  // A pull request a live Ticket follows is related to every Issue that Ticket covers, once per pair.
+  const follower = ended ? undefined : ctx.tickets.open().find(ticket => pullThreadsOf(ticket, true).includes(thread))
+  if (follower) await relatePull(ctx, follower.id, pr)
   ctx.threads.describe(githubThreadKey(ctx.repository, pr.number, ctx.deployment.repository), { facts: { autoMerge: !ended && pr.auto_merge != null ? AUTO_MERGE_ON : null } })
   return ended
 }
@@ -173,6 +178,61 @@ export async function moveToStatus(ctx: SourceContext, thread: string, issues: r
   else if (wroteGone) ctx.threads.describe(thread, { facts: { issueStatus: issueStatusFact('Merged') } })
   else if (writtenLines.length) ctx.threads.describe(thread, { facts: { issueStatus: issueStatusFact(writtenLines.join('; ')) } })
 }
+const Relations = z.array(z.looseObject({ id: z.number() }))
+/** The fact a relationship result states on the PR's Thread; `problem` only for a failure a retry could fix. */
+const relatesFact = (value: string, problem = false): ThreadFact =>
+  ({ label: { zh: '关联 Issue', en: 'Relates to' }, value, ...problem ? { problem: true as const } : {} })
+/**
+ * States GitHub's "relates to" relationship between a bound pull request and every Issue its Ticket covers: the followed
+ * Issue Threads and Channel Issues in the PR's own repository, excluding the PR itself and `ci:` threads. It runs once per
+ * pair: a KV marker per PR thread and Issue makes re-polling and later binds no-ops. A relationship that already exists is
+ * left alone (the list is read first), and a failure is a Thread fact that never fails the binding: a gone Issue is
+ * neutral, a retryable error is a problem.
+ */
+export async function relatePull(ctx: SourceContext, ticketId: string, pr: Pull): Promise<void> {
+  const ticket = ctx.tickets.get(ticketId)
+  if (!ticket || !liveTicket(ticket) || pr.id === undefined) return
+  const primary = ctx.deployment.repository
+  const repository = ctx.repository
+  const prThread = githubThreadId(repository, pr.number, primary)
+  const thread = `${SOURCE}:${prThread}`
+  // Only the Ticket that actually follows this pull request relates it.
+  if (!pullThreadsOf(ticket, true).includes(thread)) return
+  const numbers = new Set<number>()
+  for (const follow of ticket.follows ?? []) {
+    const id = follow.thread.startsWith(`${SOURCE}:`) ? follow.thread.slice(SOURCE.length + 1) : follow.thread
+    if (id === prThread || id.startsWith('ci:') || !sameRepository(threadRepository(id, primary), repository)) continue
+    const number = threadNumber(id)
+    if (Number.isFinite(number) && number > 0 && number !== pr.number) numbers.add(number)
+  }
+  for (const issue of issueRefsOf(ticket, primary)) {
+    if (issue.number !== pr.number && sameRepository(issue.repository, repository)) numbers.add(issue.number)
+  }
+  if (!numbers.size) return
+  const commands = commandsFor(ctx, repository)
+  const failures: string[] = []
+  let gone = false
+  for (const number of numbers) {
+    const marker = KV.github.relates(prThread, number)
+    if (ctx.state.get(marker) === true) continue
+    try {
+      // Read first: a relationship a person already made is not posted again, so GitHub's duplicate answer never matters.
+      const relations = await commands.api(Relations, `issues/${number}/relates_to`)
+      if (!relations.some(relation => relation.id === pr.id)) {
+        await commands.api(z.unknown(), `issues/${number}/relates_to`, '--method', 'POST', '-F', `issue_id=${pr.id}`)
+      }
+      ctx.state.set(marker, true)
+    } catch (error) {
+      if (statusTargetGone(error)) gone = true
+      else failures.push(failureMessage(error))
+      // The attempt is done: re-polling must not post the same pair again, whatever the answer was.
+      ctx.state.set(marker, true)
+    }
+  }
+  if (failures.length) ctx.threads.describe(thread, { facts: { relates: relatesFact(`failed: ${failures.join('; ')}`, true) } })
+  else if (gone) ctx.threads.describe(thread, { facts: { relates: relatesFact('Not found on GitHub') } })
+}
+
 /**
  * Moves every Issue the Tickets following an approved pull request cover to the test column and states them In review,
  * without waiting for the merge. The rule is the same as a merge — `projectStatus` chooses the column — and the facts go on

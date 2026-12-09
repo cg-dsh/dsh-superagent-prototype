@@ -48,6 +48,9 @@ Decision: **one GitHub source, several repositories** (option B), because the ag
   Ticket follows moves every Issue that Ticket covers — its followed Issue Threads as well as its Channel Issues,
   deduplicated — in the pull request's repository, with the facts on the pull request's Thread. A `github-approval:<thread>:<review id>`
   marker makes each review act once, and a later merge is idempotent.
+- **A bound pull request relates to the Issues it covers**: its Ticket's followed Issue Threads and Channel Issues in the
+  pull request's own repository are related to it once per pair, marked by `github-relates:<PR thread>:<issue>`, so the
+  Issue sidebar shows the pull request; the list is read first and an existing relationship is left alone.
 
 ## The layer beneath: every read is scoped to one repository
 
@@ -98,6 +101,7 @@ independent view of what it owes.
 | accept-time Issue status and project move (`acceptedTask`) | the Issue of the Ticket's origin Trigger, through `issueTarget` |
 | merge-time project move and Issue status (`moveToStatus`) | each Issue's channel thread, with the facts on the pull request's thread |
 | approval-time project move and Issue status (`approvePull`) | the pull request's thread, with every Issue its Tickets follow or channel |
+| PR relationship (`relatePull`) | the pull request's own repository, with its Ticket's followed Issue Threads and Channel Issues in that repository |
 
 ## Per-Ticket reconciliation: the ladder
 

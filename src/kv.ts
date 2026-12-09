@@ -67,6 +67,8 @@ export const KV = {
     reconcile: family<ReconcileSchedule, [ticketId: string]>('github-reconcile:'),
     /** One marker per review already acted on, keyed by the PR thread and the review id, so a re-read moves the board once. */
     approval: family<true, [thread: string, review: number]>('github-approval:'),
+    /** One marker per pull request and Issue already related, keyed by the PR thread and the Issue number. */
+    relates: family<true, [thread: string, issue: number]>('github-relates:'),
     /** When the comment sweep last ran; the primary repository keeps the `github-thread-sweep` key. */
     threadSweep: family<string, [repository: string, primary: string]>('github-thread-sweep',
       (repository, primary) => repository.trim().toLowerCase() === primary.trim().toLowerCase() ? '' : `:${repository}`) },

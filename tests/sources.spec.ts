@@ -6,7 +6,7 @@ import { KV } from '../src/kv.ts'
 import { apply as applyFeishu, pollThreads as pollFeishuThreads } from '../src/sources/feishu.ts'
 import { runFeishu } from '../src/sources/feishu-loops.ts'
 import { commentTrigger, githubAddress, githubChannel, issueTrigger, type GithubComment, type GithubIssue } from '../src/sources/github-trigger.ts'
-import { claimPull, observePull, pullEndNotices, pullOf, ticketBranch, type Pull } from '../src/sources/github-pull.ts'
+import { claimPull, observePull, pullEndNotices, pullOf, relatePull, ticketBranch, type Pull } from '../src/sources/github-pull.ts'
 import { ciCounts, ciFact, ciSummary } from '../src/sources/github-read.ts'
 import { apply as applyGithub, githubKind, pollFailure, pollRound } from '../src/sources/github.ts'
 import { pollThreads as pollGithubThreads } from '../src/sources/github.ts'
@@ -1048,6 +1048,78 @@ describe('github source', () => {
     expect(await observePull(h, endedPull(43, '2026-09-02T00:00:00Z'))).toBe(true)
     expect(h.store.tickets.get('t1')).toMatchObject({ ended: { outcome: 'merged' } })
     expect(claimPull(h, 't1', openPull(30))).toBe('Ticket ended because its PR was closed')
+    h.store.close()
+  })
+  it('relates a bound PR to every Issue its Ticket covers, once, skipping the PR and ci threads', async () => {
+    const h = host()
+    h.store.tickets.save({ ...openTicket('t1'), follows: [{ thread: 'github:7', own: true }, { thread: 'github:12', own: false },
+      { thread: 'github:ci:main', own: false }], channels: [githubChannel(13, 'https://github.com/acme/widgets/issues/13')] })
+    h.store.threads.save({ key: 'github:7', ref: { source: 'github', id: '7' }, createdAt: '', subscriptions: ['t1'], correlated: [],
+      pending: [], meta: { isPr: true } })
+    const reads = github(h, { 'issues/12/relates_to': [], 'issues/13/relates_to': [] })
+    const pr: Pull = { ...openPull(7), id: 700 }
+    await relatePull(h, 't1', pr)
+    // One read, then one write for each covered Issue; the PR itself and the ci thread are not related.
+    expect(bare(reads)).toEqual(['issues/12/relates_to', 'issues/12/relates_to', 'issues/13/relates_to', 'issues/13/relates_to'])
+    const posts = vi.mocked(h.commands.run).mock.calls.map(([, args]) => args).filter(args => args.includes('POST'))
+    expect(posts).toEqual([
+      ['api', 'repos/acme/widgets/issues/12/relates_to', '--method', 'POST', '-F', 'issue_id=700'],
+      ['api', 'repos/acme/widgets/issues/13/relates_to', '--method', 'POST', '-F', 'issue_id=700']])
+    // The KV markers make a later bind post nothing.
+    await relatePull(h, 't1', pr)
+    expect(reads).toHaveLength(4)
+    h.store.close()
+  })
+  it('scopes the relationship to the PR repository and leaves one a person already made alone', async () => {
+    const h = host()
+    h.store.tickets.save({ ...openTicket('t2'), follows: [{ thread: 'github:acme/gadgets#43', own: true },
+      { thread: 'github:acme/gadgets#50', own: false }] })
+    h.store.threads.save({ key: 'github:acme/gadgets#43', ref: { source: 'github', id: 'acme/gadgets#43' }, createdAt: '',
+      subscriptions: ['t2'], correlated: [], pending: [], meta: { isPr: true } })
+    // The scoped command layer is a new Commands instance, so stub the prototype to see its requests.
+    const reads: string[] = []
+    vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+      reads.push(args[1]!)
+      return JSON.stringify(args[1]!.endsWith('relates_to') ? [{ id: 4300 }] : {})
+    })
+    await relatePull(h.scope!('acme/gadgets'), 't2', { ...openPull(43), id: 4300,
+      html_url: 'https://github.com/acme/gadgets/pull/43' })
+    // The list already names the PR id, so there is no write; every call resolves under the PR's repository.
+    expect(reads.map(path => path.split('?')[0])).toEqual(['repos/acme/gadgets/issues/50/relates_to'])
+    expect(reads.some(path => path.startsWith('repos/acme/widgets/'))).toBe(false)
+    h.store.close()
+  })
+  it('records a gone Issue as a neutral fact and a retryable failure as a problem, without failing', async () => {
+    const gone = host()
+    gone.store.tickets.save({ ...openTicket('t3'), follows: [{ thread: 'github:7', own: true }, { thread: 'github:12', own: false }] })
+    gone.store.threads.save({ key: 'github:7', ref: { source: 'github', id: '7' }, createdAt: '', subscriptions: ['t3'], correlated: [],
+      pending: [], meta: { isPr: true } })
+    github(gone, { 'issues/12/relates_to': refused(404, 'Not Found') })
+    await relatePull(gone, 't3', { ...openPull(7), id: 700 })
+    expect(gone.store.threads.get('github:7')!.meta.facts).toMatchObject({ relates: { value: 'Not found on GitHub' } })
+    expect((gone.store.threads.get('github:7')!.meta.facts as Record<string, { problem?: true }>).relates!.problem).toBeUndefined()
+    gone.store.close()
+
+    const failing = host()
+    failing.store.tickets.save({ ...openTicket('t4'), follows: [{ thread: 'github:7', own: true }, { thread: 'github:12', own: false }] })
+    failing.store.threads.save({ key: 'github:7', ref: { source: 'github', id: '7' }, createdAt: '', subscriptions: ['t4'], correlated: [],
+      pending: [], meta: { isPr: true } })
+    github(failing, { 'issues/12/relates_to': refused(500, 'Server Error') })
+    await expect(relatePull(failing, 't4', { ...openPull(7), id: 700 })).resolves.toBeUndefined()
+    expect(failing.store.threads.get('github:7')!.meta.facts).toMatchObject({ relates: { problem: true,
+      value: expect.stringContaining('failed:') } })
+    failing.store.close()
+  })
+  it('relates the PR as soon as observePull binds it to a Ticket', async () => {
+    const h = host()
+    // The covered Issue is the Ticket's Channel Issue; its follows hold no other PR, so observePull may bind this one.
+    h.store.tickets.save({ ...openTicket('t5'), execution: execution('fix-5'),
+      channels: [githubChannel(12, 'https://github.com/acme/widgets/issues/12')] })
+    const pr: Pull = { ...agentsPull(7, 'agent/fix-5'), id: 700 }
+    const reads = github(h, { 'issues/12/relates_to': [] })
+    await observePull(h, pr)
+    expect(h.store.tickets.get('t5')!.follows).toContainEqual({ thread: 'github:7', own: true })
+    expect(bare(reads)).toEqual(['issues/12/relates_to', 'issues/12/relates_to'])
     h.store.close()
   })
   /** GitHub answering conditional reads: each path's body and ETag, and a matching If-None-Match answers 304. */
