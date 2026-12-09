@@ -10,13 +10,13 @@ import { approvedReview, branchCiTrigger, ciTrigger, commentTrigger, CommentSche
   from './github-trigger.ts'
 import { githubLink, sendGithub } from './github-channel.ts'
 import type { GithubComment, PullRef } from './github-trigger.ts'
-import { approvePull, observePull, pullRefsOf, PullSchema, pullsOf, readPull, relateIssueToPull, relatesFact, ticketRepository, type Pull } from './github-pull.ts'
+import { addSubIssue, approvePull, observePull, parentIssueFact, pullRefsOf, PullSchema, pullsOf, pullThreadsOf, readPull, ticketRepository, type Pull } from './github-pull.ts'
 import { health, sourceContext, type Health, type SourceContext } from './host.ts'
 import { KV, type Key } from '../kv.ts'
 import { cursorAt, eachLimit, pause, POLL_CONCURRENCY, POLL_HORIZON_MS, pollThreads as pollEach } from './poll.ts'
 import { noteActivity, noteReconciliation, reconciliationDue, scheduleOf } from './github-reconcile.ts'
 import { branchCiThreadId, githubThreadId, githubThreadKey, sameRepository, threadNumber, threadRepository, threadRepositoryOf } from './github-thread.ts'
-import { failureMessage, statusTargetGone } from './github-status.ts'
+import { failureMessage, issueTarget, statusTargetGone } from './github-status.ts'
 import type { Localized, SourceKind } from './kind.ts'
 import { z } from 'zod'
 
@@ -198,6 +198,8 @@ const RELATION_SCANS_PER_ROUND = 3
 /** The timeline pages one Issue scan reads: cross-references to a pull request sit near the Issue's recent history. */
 const TIMELINE_PAGES = 3
 const TIMELINE_PAGE_SIZE = 100
+const IssueIdentity = z.looseObject({ id: z.number(), state: z.string().nullish(),
+  parent: z.looseObject({ number: z.number().nullish() }).nullish() })
 const TimelineEntry = z.looseObject({
   source: z.looseObject({ issue: z.looseObject({ number: z.number().nullish(), id: z.number().nullish(),
     repository_url: z.string().nullish(), pull_request: z.unknown().nullish() }).nullish() }).nullish(),
@@ -674,61 +676,77 @@ async function scanIssueRelations(ctx: SourceContext, round: Round): Promise<voi
   const candidates = ctx.threads.subscribed(SOURCE)
     .filter(thread => sameRepository(threadRefRepository(ctx, thread.ref.id), ctx.repository))
     .filter(thread => !thread.ref.id.startsWith('ci:') && thread.meta.isPr === false && thread.meta.gone === undefined)
-    .filter(thread => ctx.state.get(KV.github.relatesScan(threadRefId(ctx, thread.ref.id))) === undefined)
+    .filter(thread => ctx.state.get(KV.github.subIssueScan(threadRefId(ctx, thread.ref.id))) === undefined)
   for (const thread of candidates.slice(0, round.relationScans)) {
     if (stopped(ctx, round)) return
     round.relationScans -= 1
     await scanTimeline(ctx, round, thread)
   }
 }
-/** Scans one Issue's timeline and relates each cross-referenced pull request, stating failures on the Issue's Thread. */
+/** Scans one Issue's timeline and links the Issue under the hierarchy its cross-references imply, without a Ticket needed. */
 async function scanTimeline(ctx: SourceContext, round: Round, thread: Thread): Promise<void> {
   const id = threadRefId(ctx, thread.ref.id)
   const number = threadNumber(id)
-  const marker = KV.github.relatesScan(id)
+  const marker = KV.github.subIssueScan(id)
   const commands = ctx.commands.withSignal(round.signal)
-  const pullRequests = new Map<number, number>()
+  // Issue cross-references become the parent directly; a pull request falls back to the Issue of its Ticket, when one exists.
+  const referenced: number[] = []
+  const pulls: number[] = []
   try {
     for (let page = 1; page <= TIMELINE_PAGES; page += 1) {
       const entries = await commands.api(z.array(TimelineEntry), `issues/${number}/timeline?per_page=${TIMELINE_PAGE_SIZE}&page=${page}`)
       for (const entry of entries) {
         const issue = entry.source?.issue
-        const pullNumber = issue?.number, pullId = issue?.id
-        // Only a cross-reference to a pull request relates anything; an Issue reference needs no action.
-        if (issue?.pull_request == null || pullNumber == null || pullId == null
-          || !Number.isFinite(pullNumber) || !Number.isFinite(pullId)) continue
+        if (!issue || issue.number == null || !Number.isFinite(issue.number) || issue.number === number) continue
         const sourceRepository = /\/repos\/([^/]+\/[^/]+)$/.exec(issue.repository_url ?? '')?.[1]
         if (sourceRepository && !sameRepository(sourceRepository, ctx.repository)) continue
-        if (!pullRequests.has(pullNumber)) pullRequests.set(pullNumber, pullId)
+        const list = issue.pull_request != null ? pulls : referenced
+        if (!list.includes(issue.number)) list.push(issue.number)
       }
       if (entries.length < TIMELINE_PAGE_SIZE) break
     }
   } catch (error) {
     // A gone Issue or a failed read ends the scan for this thread; only a retryable read is a fact, and the round goes on.
     if (statusTargetGone(error)) ctx.state.set(marker, true)
-    else ctx.threads.describe(thread.key, { facts: { relates: relatesFact(`failed: ${failureMessage(error)}`, true) } })
+    else ctx.threads.describe(thread.key, { facts: { parentIssue: parentIssueFact(`failed: ${failureMessage(error)}`, true) } })
     return
   }
-  const failures: string[] = []
-  let gone = false
-  for (const [prNumber, idOfPull] of pullRequests) {
-    if (prNumber === number) continue
-    let prId: number | undefined = idOfPull
-    // The timeline normally carries the pull request's internal id; one read gets it when it does not.
-    if (!prId) {
-      try { prId = (await readPull(ctx, prNumber, round.signal)).id } catch (error) {
-        if (statusTargetGone(error)) gone = true
-        else failures.push(failureMessage(error))
-        continue
-      }
-    }
-    if (prId === undefined) continue
-    const outcome = await relateIssueToPull(ctx, ctx.repository, number, { number: prNumber, id: prId })
-    if (outcome?.gone) gone = true
-    else if (outcome?.failure) failures.push(outcome.failure)
+  if (!referenced.length && !pulls.length) {
+    ctx.state.set(marker, true)
+    return
   }
-  if (failures.length) ctx.threads.describe(thread.key, { facts: { relates: relatesFact(`failed: ${failures.join('; ')}`, true) } })
-  else if (gone) ctx.threads.describe(thread.key, { facts: { relates: relatesFact('Not found on GitHub') } })
+  let own: z.infer<typeof IssueIdentity>
+  try { own = await commands.api(IssueIdentity, `issues/${number}`) } catch (error) {
+    if (statusTargetGone(error)) {
+      ctx.state.set(marker, true)
+      ctx.threads.describe(thread.key, { facts: { parentIssue: parentIssueFact('Not found on GitHub') } })
+    } else ctx.threads.describe(thread.key, { facts: { parentIssue: parentIssueFact(`failed: ${failureMessage(error)}`, true) } })
+    return
+  }
+  // Never reparent an Issue that already has a parent; its hierarchy is GitHub's own.
+  if (own.parent != null) {
+    ctx.state.set(marker, true)
+    return
+  }
+  let parent: number | undefined = referenced[0]
+  if (parent === undefined) {
+    const primary = ctx.deployment.repository
+    for (const pullNumber of pulls) {
+      const prThread = `github:${githubThreadId(ctx.repository, pullNumber, primary)}`
+      const ticket = ctx.tickets.open().find(item => pullThreadsOf(item, true).includes(prThread))
+      const target = ticket && issueTarget(ctx.triggers.get(ticket.origin.triggerId), primary)
+      if (target && sameRepository(target.repository, ctx.repository) && target.number !== number) { parent = target.number; break }
+    }
+  }
+  if (parent === undefined || parent === number) {
+    // Only a pull request cross-reference without a known Ticket: no parent to use, leave the Issue alone.
+    ctx.state.set(marker, true)
+    return
+  }
+  const outcome = await addSubIssue(ctx, ctx.repository, parent, { number, id: own.id })
+  if (outcome?.gone) ctx.threads.describe(thread.key, { facts: { parentIssue: parentIssueFact('Not found on GitHub') } })
+  else if (outcome?.settled) ctx.threads.describe(thread.key, { facts: { parentIssue: parentIssueFact('Not applicable') } })
+  else if (outcome?.failure) ctx.threads.describe(thread.key, { facts: { parentIssue: parentIssueFact(`failed: ${outcome.failure}`, true) } })
   ctx.state.set(marker, true)
 }
 

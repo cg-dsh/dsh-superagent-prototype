@@ -58,6 +58,36 @@ export function clearStaleStatusFacts(store: Store): void {
   store.set(KV.maintenance.staleStatusFacts, STATUS_FACTS_REPAIR)
 }
 
+/** The version of the abandoned pull-request relationship fact cleanup; bump it to run again on a state directory. */
+export const RELATES_PULL_FACTS_REPAIR = 1
+/**
+ * Removes the `Relates to` facts an earlier build wrote while trying GitHub's `relates_to` with pull requests. That API
+ * refuses pull requests by design (`Source issue may only be an issue`), and the `Not found on GitHub` answers it left for
+ * the same attempts describe a mechanism this version no longer uses; the hierarchy now uses sub-issue links instead. The
+ * KV marker makes it one pass per state directory.
+ */
+export function dropPullRelationFacts(store: Store): void {
+  if (store.get(KV.maintenance.relatesPullFacts) === RELATES_PULL_FACTS_REPAIR) return
+  for (const thread of store.threads.list()) {
+    const facts = isObject(thread.meta.facts) ? thread.meta.facts : undefined
+    if (!facts) continue
+    const next = { ...facts }
+    let changed = false
+    for (const [id, value] of Object.entries(facts)) {
+      if (!isObject(value) || typeof value.value !== 'string') continue
+      const label = value.label
+      const relates = isObject(label) ? label.en === 'Relates to' : label === 'Relates to'
+      if (!relates) continue
+      const refused = value.value.startsWith('failed:') && value.value.includes('Source issue may only be an issue')
+      if (!refused && value.value !== 'Not found on GitHub') continue
+      delete next[id]
+      changed = true
+    }
+    if (changed) store.threads.save({ ...thread, meta: { ...thread.meta, facts: next } })
+  }
+  store.set(KV.maintenance.relatesPullFacts, RELATES_PULL_FACTS_REPAIR)
+}
+
 /** Runs one migration step, prefixing any thrown error with the name of the record that failed. */
 function step<T>(record: string, work: () => T): T {
   try { return work() } catch (error) { throw new Error(`${record}: ${error instanceof Error ? error.message : String(error)}`, { cause: error }) }

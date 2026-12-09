@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { SCHEMA_VERSION, Store } from '../src/app/store.ts'
 import { KV } from '../src/kv.ts'
-import { STATUS_FACTS_REPAIR, basisOf, clearStaleStatusFacts, reasonsOf, withoutCopies } from '../src/app/migration.ts'
+import { RELATES_PULL_FACTS_REPAIR, STATUS_FACTS_REPAIR, basisOf, clearStaleStatusFacts, dropPullRelationFacts, reasonsOf, withoutCopies } from '../src/app/migration.ts'
 import { Prompts, composePrompt, defaultPrompts } from '../src/app/prompts.ts'
 import { masterPrompt } from '../src/app/context.ts'
 
@@ -577,4 +577,35 @@ it('removes a project-status fact left by the broken GraphQL path once, and leav
   clearStaleStatusFacts(opened)
   expect(opened.threads.get('github:1')!.meta.facts).toEqual({ projectStatus: stale })
   opened.close()
+})
+
+it('removes the abandoned relates_to facts once, and leaves every other fact', () => {
+  const path = join(directory, 'db.sqlite')
+  new Store(path).close()
+  const thread = (key: string, facts: Record<string, unknown>) => ({ key, ref: { source: 'github', id: key.slice('github:'.length) },
+    createdAt: '', subscriptions: [], correlated: [], pending: [], meta: { facts } })
+  const relates = (value: string, problem = false) => ({ label: { zh: '关联 Issue', en: 'Relates to' }, value, ...problem ? { problem: true } : {} })
+  const unrelated = { label: { zh: '项目状态', en: 'Project status' }, value: 'Project: Backlog → Testing/Waiting for test' }
+  const refused = relates('failed: gh: An error occurred: Source issue may only be an issue (HTTP 422)', true)
+  const db = new DatabaseSync(path)
+  db.prepare('DELETE FROM kv WHERE key = ?').run(KV.maintenance.relatesPullFacts)
+  db.prepare('INSERT INTO thread VALUES (?,?)').run('github:5', JSON.stringify(thread('github:5', { relates: refused, projectStatus: unrelated })))
+  db.prepare('INSERT INTO thread VALUES (?,?)').run('github:6', JSON.stringify(thread('github:6', { relates: relates('Not found on GitHub') })))
+  db.close()
+
+  const store = new Store(path)
+  expect(store.threads.get('github:5')!.meta.facts).toEqual({ projectStatus: unrelated })
+  expect(store.threads.get('github:6')!.meta.facts).toEqual({})
+  expect(store.get(KV.maintenance.relatesPullFacts)).toBe(RELATES_PULL_FACTS_REPAIR)
+  store.close()
+
+  // The marker is durable: a later open and a direct call leave a fact that came back alone.
+  const after = new DatabaseSync(path)
+  after.prepare('UPDATE thread SET value = ? WHERE key = ?').run(JSON.stringify(thread('github:6', { relates: refused })), 'github:6')
+  after.close()
+  const again = new Store(path)
+  expect(again.threads.get('github:6')!.meta.facts).toEqual({ relates: refused })
+  dropPullRelationFacts(again)
+  expect(again.threads.get('github:6')!.meta.facts).toEqual({ relates: refused })
+  again.close()
 })

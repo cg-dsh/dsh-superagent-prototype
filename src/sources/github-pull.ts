@@ -7,9 +7,10 @@ import type { SourceContext } from './host.ts'
 import { githubPage, SOURCE, UserSchema, type PullRef } from './github-trigger.ts'
 import { githubThreadId, githubThreadKey, pullNumberFromThread, sameRepository, threadNumber, threadRepository } from './github-thread.ts'
 import { moveIssuesToStatus } from './github-projects.ts'
-import { commandsFor, failureMessage, ISSUE_STATUS_IN_REVIEW, issueStatusFact, planningStatus, projectStatusFact, setIssuesStatus, statusTargetGone, statusWriteFact, type IssueRef } from './github-status.ts'
+import { commandsFor, failureMessage, ISSUE_STATUS_IN_REVIEW, issueStatusFact, issueTarget, planningStatus, projectStatusFact, setIssuesStatus, statusTargetGone, statusWriteFact, type IssueRef } from './github-status.ts'
 import type { GithubConfig } from './github.ts'
 import { KV } from '../kv.ts'
+import { CliError } from '../infra/commands.ts'
 
 /** A pull request as GitHub returns it, exported so a poll can keep its last read and reuse it when GitHub answers 304. */
 export const PullSchema = z.looseObject({
@@ -178,41 +179,44 @@ export async function moveToStatus(ctx: SourceContext, thread: string, issues: r
   else if (wroteGone) ctx.threads.describe(thread, { facts: { issueStatus: issueStatusFact('Merged') } })
   else if (writtenLines.length) ctx.threads.describe(thread, { facts: { issueStatus: issueStatusFact(writtenLines.join('; ')) } })
 }
-const Relations = z.array(z.looseObject({ id: z.number() }))
-/** The fact a relationship result states on a Thread; `problem` only for a failure a retry could fix. */
-export const relatesFact = (value: string, problem = false): ThreadFact =>
-  ({ label: { zh: '关联 Issue', en: 'Relates to' }, value, ...problem ? { problem: true as const } : {} })
-/** What relating one Issue to one PR left behind, when it was not already done. */
-export interface RelationOutcome { gone?: boolean; failure?: string }
+/** The fact a sub-issue result states on the child's Thread; `problem` only for a failure a retry could fix. */
+export const parentIssueFact = (value: string, problem = false): ThreadFact =>
+  ({ label: { zh: '父 Issue', en: 'Parent issue' }, value, ...problem ? { problem: true as const } : {} })
+/** A covered Issue as a sub-issue read returns it: its internal id, state, and GitHub's current parent when it has one. */
+const CoveredIssue = z.looseObject({ id: z.number(), state: z.string().nullish(),
+  parent: z.looseObject({ number: z.number().nullish() }).nullish() })
+/** What linking one child under one parent left behind, when it was not already done. */
+export interface SubIssueOutcome { gone?: boolean; failure?: string; settled?: true }
+/** The durable pair marker: the parent thread id and the child number, checked before any call. */
+const subIssueMarker = (ctx: SourceContext, repository: string, parent: number, child: number) =>
+  KV.github.subIssue(githubThreadId(repository, parent, ctx.deployment.repository), child)
 /**
- * Relates one Issue to one pull request once: a KV marker per (PR thread, Issue number) makes the pair a no-op, the
- * relationship is read first so one a person already made is left alone, and a failure comes back to the caller to state
- * as a fact. The PR's internal `id` is what the body names, not its number.
+ * Links one Issue as a sub-issue (child) of another, once: the pair marker is checked first and set after the attempt
+ * whatever its answer. A 422 (a closed or already-parented child, an invalid link) settles quietly and is never a problem;
+ * a gone child is neutral; only a retryable failure comes back to be stated as a problem fact. `replace_parent` is always
+ * false: an Issue that already has a parent is never reparented.
  */
-export async function relateIssueToPull(ctx: SourceContext, repository: string, issue: number,
-  pr: { number: number; id: number }): Promise<RelationOutcome | undefined> {
-  const marker = KV.github.relates(githubThreadId(repository, pr.number, ctx.deployment.repository), issue)
+export async function addSubIssue(ctx: SourceContext, repository: string, parent: number,
+  child: { number: number; id: number }): Promise<SubIssueOutcome | undefined> {
+  const marker = subIssueMarker(ctx, repository, parent, child.number)
   if (ctx.state.get(marker) === true) return undefined
   try {
-    const commands = commandsFor(ctx, repository)
-    const relations = await commands.api(Relations, `issues/${issue}/relates_to`)
-    if (!relations.some(relation => relation.id === pr.id)) {
-      await commands.api(z.unknown(), `issues/${issue}/relates_to`, '--method', 'POST', '-F', `issue_id=${pr.id}`)
-    }
+    await commandsFor(ctx, repository).api(z.unknown(), `issues/${parent}/sub_issues`, '--method', 'POST',
+      '-F', `sub_issue_id=${child.id}`, '-F', 'replace_parent=false')
     ctx.state.set(marker, true)
     return undefined
   } catch (error) {
-    // The attempt is done, whatever the answer was: re-polling must not post the same pair again.
     ctx.state.set(marker, true)
+    if (error instanceof CliError && error.code === 422) return { settled: true }
     return statusTargetGone(error) ? { gone: true } : { failure: failureMessage(error) }
   }
 }
 /**
- * States GitHub's "relates to" relationship between a bound pull request and every Issue its Ticket covers: the followed
- * Issue Threads and Channel Issues in the PR's own repository, excluding the PR itself and `ci:` threads. It runs once per
- * pair: a KV marker per PR thread and Issue makes re-polling and later binds no-ops. A relationship that already exists is
- * left alone (the list is read first), and a failure is a Thread fact that never fails the binding: a gone Issue is
- * neutral, a retryable error is a problem.
+ * Links every Issue a bound pull request covers under the Ticket's own Issue as GitHub sub-issues. GitHub refuses PR↔Issue
+ * relationships in both REST and GraphQL ("may only be an issue"), so the visible structure is the parent/child hierarchy:
+ * the Ticket's accepted Issue is the parent and each other covered Issue becomes a child. A child that already has a parent
+ * is skipped untouched (never reparented); a gone child is neutral, a 422 settles neutral, and only a retryable failure is a
+ * problem fact on the child's Thread. Never fails the bind.
  */
 export async function relatePull(ctx: SourceContext, ticketId: string, pr: Pull): Promise<void> {
   const ticket = ctx.tickets.get(ticketId)
@@ -221,28 +225,52 @@ export async function relatePull(ctx: SourceContext, ticketId: string, pr: Pull)
   const repository = ctx.repository
   const prThread = githubThreadId(repository, pr.number, primary)
   const thread = `${SOURCE}:${prThread}`
-  // Only the Ticket that actually follows this pull request relates it.
+  // Only the Ticket that actually follows this pull request links its Issues.
   if (!pullThreadsOf(ticket, true).includes(thread)) return
-  const numbers = new Set<number>()
+  // The parent is the Issue the Ticket was accepted from, else its first Channel Issue in this repository.
+  const accepted = issueTarget(ctx.triggers.get(ticket.origin.triggerId), primary)
+  const channels = issueRefsOf(ticket, primary).filter(issue => sameRepository(issue.repository, repository))
+  const parent = accepted && sameRepository(accepted.repository, repository) ? accepted.number
+    : channels[0]?.number
+  if (parent === undefined || parent === pr.number) return
+  // Every other covered Issue: followed Issue Threads plus Channel Issues, deduplicated, PR excluded, with its Thread id.
+  const threads = new Map<number, string>()
   for (const follow of ticket.follows ?? []) {
     const id = follow.thread.startsWith(`${SOURCE}:`) ? follow.thread.slice(SOURCE.length + 1) : follow.thread
     if (id === prThread || id.startsWith('ci:') || !sameRepository(threadRepository(id, primary), repository)) continue
     const number = threadNumber(id)
-    if (Number.isFinite(number) && number > 0 && number !== pr.number) numbers.add(number)
+    if (Number.isFinite(number) && number > 0 && number !== parent && number !== pr.number) threads.set(number, id)
   }
-  for (const issue of issueRefsOf(ticket, primary)) {
-    if (issue.number !== pr.number && sameRepository(issue.repository, repository)) numbers.add(issue.number)
+  for (const issue of channels) {
+    if (issue.number === parent || issue.number === pr.number) continue
+    if (!threads.has(issue.number)) threads.set(issue.number, githubThreadId(repository, issue.number, primary))
   }
-  if (!numbers.size) return
-  const failures: string[] = []
-  let gone = false
-  for (const number of numbers) {
-    const outcome = await relateIssueToPull(ctx, repository, number, { number: pr.number, id: pr.id })
-    if (outcome?.gone) gone = true
-    else if (outcome?.failure) failures.push(outcome.failure)
+  for (const [number, childThread] of threads) {
+    const marker = subIssueMarker(ctx, repository, parent, number)
+    if (ctx.state.get(marker) === true) continue
+    const key = `${SOURCE}:${childThread}`
+    let child: z.infer<typeof CoveredIssue>
+    try {
+      child = await commandsFor(ctx, repository).api(CoveredIssue, `issues/${number}`)
+    } catch (error) {
+      if (statusTargetGone(error)) {
+        ctx.state.set(marker, true)
+        ctx.threads.describe(key, { facts: { parentIssue: parentIssueFact('Not found on GitHub') } })
+      } else {
+        ctx.threads.describe(key, { facts: { parentIssue: parentIssueFact(`failed: ${failureMessage(error)}`, true) } })
+      }
+      continue
+    }
+    // An Issue that already has a parent is left alone: never reparent, whatever the marker says.
+    if (child.parent != null) {
+      ctx.state.set(marker, true)
+      continue
+    }
+    const outcome = await addSubIssue(ctx, repository, parent, { number, id: child.id })
+    if (outcome?.gone) ctx.threads.describe(key, { facts: { parentIssue: parentIssueFact('Not found on GitHub') } })
+    else if (outcome?.settled) ctx.threads.describe(key, { facts: { parentIssue: parentIssueFact('Not applicable') } })
+    else if (outcome?.failure) ctx.threads.describe(key, { facts: { parentIssue: parentIssueFact(`failed: ${outcome.failure}`, true) } })
   }
-  if (failures.length) ctx.threads.describe(thread, { facts: { relates: relatesFact(`failed: ${failures.join('; ')}`, true) } })
-  else if (gone) ctx.threads.describe(thread, { facts: { relates: relatesFact('Not found on GitHub') } })
 }
 
 /**

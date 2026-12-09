@@ -67,17 +67,19 @@ export const KV = {
     reconcile: family<ReconcileSchedule, [ticketId: string]>('github-reconcile:'),
     /** One marker per review already acted on, keyed by the PR thread and the review id, so a re-read moves the board once. */
     approval: family<true, [thread: string, review: number]>('github-approval:'),
-    /** One marker per pull request and Issue already related, keyed by the PR thread and the Issue number. */
-    relates: family<true, [thread: string, issue: number]>('github-relates:'),
-    /** One marker per Issue thread whose timeline was scanned for cross-referenced pull requests. */
-    relatesScan: family<true, [thread: string]>('github-relates-scan:'),
+    /** One marker per parent Issue and child Issue already linked as sub-issues, keyed by the parent thread and child number. */
+    subIssue: family<true, [thread: string, child: number]>('github-subissue:'),
+    /** One marker per Issue thread whose timeline was scanned for cross-referenced Issues and pull requests. */
+    subIssueScan: family<true, [thread: string]>('github-subissue-scan:'),
     /** When the comment sweep last ran; the primary repository keeps the `github-thread-sweep` key. */
     threadSweep: family<string, [repository: string, primary: string]>('github-thread-sweep',
       (repository, primary) => repository.trim().toLowerCase() === primary.trim().toLowerCase() ? '' : `:${repository}`) },
   /** One record per Ticket whose cleanup command ran, so it never runs twice. */
   cleanup: family<string, [ticketId: string]>('cleanup:'),
   /** One-time data repairs run when the Store opens: the version each already ran at, so a later open does not repeat it. */
-  maintenance: { staleStatusFacts: record<number>('maintenance-stale-status-facts') },
+  maintenance: { staleStatusFacts: record<number>('maintenance-stale-status-facts'),
+    /** The abandoned pull-request `Relates to` facts removed by the one-time cleanup. */
+    relatesPullFacts: record<number>('maintenance-relates-pull-facts') },
   /**
    * Feishu Source: known chats (`true` for direct messages); per-chat history cursor and active topics mapped from topic ID
    * to last-seen timestamp; and per-polled-thread seen message IDs and initialization flag.

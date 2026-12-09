@@ -48,13 +48,12 @@ Decision: **one GitHub source, several repositories** (option B), because the ag
   Ticket follows moves every Issue that Ticket covers — its followed Issue Threads as well as its Channel Issues,
   deduplicated — in the pull request's repository, with the facts on the pull request's Thread. A `github-approval:<thread>:<review id>`
   marker makes each review act once, and a later merge is idempotent.
-- **A bound pull request relates to the Issues it covers**: its Ticket's followed Issue Threads and Channel Issues in the
-  pull request's own repository are related to it once per pair, marked by `github-relates:<PR thread>:<issue>`, so the
-  Issue sidebar shows the pull request; the list is read first and an existing relationship is left alone.
-- **An Issue timeline relates the pull requests it cross-references**: Issue Threads the Source polls are scanned once
-  each (`github-relates-scan:<issue thread>`, at most three a round), relating every cross-referenced pull request in the
-  same repository even when no Ticket exists; the per-pair marker above then keeps a later ticket path from duplicating it.
-
+- **A bound pull request links the Issues it covers as sub-issues**: GitHub refuses PR↔Issue relationships, so the
+  Ticket's own Issue becomes the parent of every other covered Issue in the same repository, marked once per pair by
+  `github-subissue:<parent thread>:<child number>`. An Issue that already has a parent is left alone.
+- **An Issue timeline links cross-referenced Issues**: Issue Threads the Source polls are scanned once each
+  (`github-subissue-scan:<issue thread>`, at most three a round); a cross-referenced Issue becomes the parent, and a
+  PR-only cross-reference falls back to that PR's Ticket Issue when one is known, otherwise nothing is linked.
 ## The layer beneath: every read is scoped to one repository
 
 `Commands.api(path, ...)` resolves the path under `repos/<commands.repository>/`, and every repository-scoped GitHub read
@@ -104,8 +103,9 @@ independent view of what it owes.
 | accept-time Issue status and project move (`acceptedTask`) | the Issue of the Ticket's origin Trigger, through `issueTarget` |
 | merge-time project move and Issue status (`moveToStatus`) | each Issue's channel thread, with the facts on the pull request's thread |
 | approval-time project move and Issue status (`approvePull`) | the pull request's thread, with every Issue its Tickets follow or channel |
+| PR sub-issue link (`relatePull`) | the pull request's own repository: the Ticket's Issue is the parent of its covered Issues |
+| Issue timeline sub-issue link (`scanIssueRelations`) | the Issue thread's own repository, from its cross-referenced Issues |
 | PR relationship (`relatePull`) | the pull request's own repository, with its Ticket's followed Issue Threads and Channel Issues in that repository |
-| Issue timeline relationship (`scanIssueRelations`) | the Issue thread's own repository, from its cross-referenced pull requests |
 
 ## Per-Ticket reconciliation: the ladder
 
