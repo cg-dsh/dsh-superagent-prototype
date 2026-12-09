@@ -595,6 +595,21 @@ describe('github source', () => {
     expect([20, 21, 22, 23].every(number => h.store.get(KV.github.subIssueScan(String(number))) === true)).toBe(true)
     h.store.close()
   })
+  it('scans the newest Issue threads first, so a fresh Issue does not wait behind the backfill', async () => {
+    const h = host()
+    const day = 24 * 3600_000
+    const thread = (number: number, ago: number) => h.store.threads.save({ key: `github:${number}`,
+      ref: { source: 'github', id: String(number) }, createdAt: new Date(Date.now() - ago).toISOString(),
+      lastAt: new Date(Date.now() - ago).toISOString(), subscriptions: ['t1'], correlated: [], pending: [],
+      meta: { number, isPr: false, title: `Issue ${number}` } })
+    thread(40, 30 * day)
+    thread(41, 0)
+    const reads = github(h, { 'issues/40/timeline': [], 'issues/41/timeline': [],
+      'issues/40/comments': [], 'issues/41/comments': [] })
+    await pollGithubThreads(h)
+    expect(bare(reads).filter(path => path?.endsWith('/timeline'))).toEqual(['issues/41/timeline', 'issues/40/timeline'])
+    h.store.close()
+  })
   it('does not fail a poll for a gone timeline, and posts nothing for an Issue without cross-referenced PRs', async () => {
     const h = host()
     h.store.threads.save({ key: 'github:30', ref: { source: 'github', id: '30' }, createdAt: '2026-09-01T00:00:00Z',

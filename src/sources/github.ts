@@ -677,6 +677,8 @@ async function scanIssueRelations(ctx: SourceContext, round: Round): Promise<voi
     .filter(thread => sameRepository(threadRefRepository(ctx, thread.ref.id), ctx.repository))
     .filter(thread => !thread.ref.id.startsWith('ci:') && thread.meta.isPr === false && thread.meta.gone === undefined)
     .filter(thread => ctx.state.get(KV.github.subIssueScan(threadRefId(ctx, thread.ref.id))) === undefined)
+    // Newest activity first, so a freshly created Issue is scanned within a round or two instead of behind the backfill.
+    .sort((a, b) => (b.lastAt ?? b.createdAt).localeCompare(a.lastAt ?? a.createdAt))
   for (const thread of candidates.slice(0, round.relationScans)) {
     if (stopped(ctx, round)) return
     round.relationScans -= 1
