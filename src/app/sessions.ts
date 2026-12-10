@@ -64,6 +64,20 @@ declare module '@deepseek-ai/cordis' {
  */
 const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
   'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent']
+/** The tools the main Session keeps: the profile's `mcp__*` tools are added to these at bind time. */
+const MASTER_TOOLS = ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill']
+/**
+ * The MCP tools the profile registered for `agent`, by their `mcp__<server>__<tool>` names. DSH attaches MCP tools after the
+ * preset is selected, so they are discovered from the agent's live tool registry at each bind rather than cached: a server
+ * that connects later must still reach a Session decorated before it. Nothing outside the `mcp__` prefix is taken.
+ */
+function profileMcpTools(agent: Agent): string[] {
+  try {
+    const registry = agent.ctx.tools as { schemas?: (scope?: object) => { name: string }[] }
+    const names = (registry.schemas?.(agent) ?? []).map(tool => tool.name).filter(name => name.startsWith('mcp__'))
+    return [...new Set(names)]
+  } catch { return [] }
+}
 /** What the main Session is told when it would wait: what it waits for comes to it, and a waiting step holds back the next. */
 const NO_WAIT = 'Reports, follow_up notices, new candidates and a background job\'s end with its output arrive by themselves as messages; '
   + 'end the turn instead of waiting for them.'
@@ -331,8 +345,11 @@ export class Sessions {
     if (this.bindings.get(agent) !== binding) return
     const register = this.registerTool(agent, binding)
     for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
+    // The profile's MCP tools are named `mcp__<server>__<tool>`, so an exact-name allowlist must be extended with them.
+    const mcp = profileMcpTools(agent)
+    this.ctx.logger.info('dsh-superagent: %s session %s gets %d MCP tools', master ? 'main' : 'executor', agent.id, mcp.length)
     if (master) {
-      binding.disposers.push(agent.ctx.tools.restrict({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }),
+      binding.disposers.push(agent.ctx.tools.restrict({ allow: [...MASTER_TOOLS, ...mcp] }),
         agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))))
     } else {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
@@ -361,7 +378,9 @@ export class Sessions {
   private workOnly(agent: Agent, ticketId: string): (() => void)[] {
     const store = this.host.store
     const parent = scopeParentOf(agent)
-    const allow = WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
+    // The profile's MCP tools join the work tools, discovered afresh for this bind so a later-connected server is not missed.
+    const allow = [...WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent)),
+      ...profileMcpTools(agent).filter(name => agent.ctx.tools.get(name, parent))]
     return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(() => {
       const current = store.tickets.get(ticketId)
       return !current || !liveTicket(current) ? 'Ticket ended; new work needs a new authorized ticket' : undefined

@@ -48,6 +48,8 @@ let sections: Map<string, Section>
 type Guard = (execution?: { name: string; arguments: unknown }) => string | undefined
 let guards: Map<string, Guard>
 let restricts: Map<string, unknown[]>
+/** MCP tools the fake profile registers for every agent; a test sets them before (re)creating the Runtime. */
+let mcpTools: string[] = []
 type HttpHandler = (req: unknown, res: unknown) => Promise<void>
 let http: HttpHandler
 async function api(method: string, path: string): Promise<{ status: number; body: unknown }> {
@@ -159,6 +161,7 @@ beforeEach(async () => {
   sections = new Map()
   guards = new Map()
   restricts = new Map()
+  mcpTools = []
   deliveries = vi.fn()
   controller = {
     create: vi.fn(async ({ sessionId, agentPreset }) => {
@@ -174,10 +177,12 @@ beforeEach(async () => {
         // Preset tools are inherited; subagent is registered on the agent itself and cannot be named by restrict.
         get: (name: string, scope?: object) => {
           const own = scope === agents.get(sessionId)
-          return (scope === preset || own) && inherited.includes(name) || own && name === 'subagent' ? { name } : undefined
+          const available = [...inherited, ...mcpTools]
+          return (scope === preset || own) && available.includes(name) || own && name === 'subagent' ? { name } : undefined
         },
+        schemas: vi.fn(() => [...inherited, ...mcpTools].map(name => ({ name }))),
         restrict: vi.fn((rule: { allow: string[] }) => {
-          if (rule.allow.some(name => !inherited.includes(name))) throw new Error('Restriction names a non-inherited tool')
+          if (rule.allow.some(name => ![...inherited, ...mcpTools].includes(name))) throw new Error('Restriction names a non-inherited tool')
           restricts.set(sessionId, [...restricts.get(sessionId) ?? [], rule]); return () => {}
         }),
         guard: vi.fn((check: Guard) => { guards.set(sessionId, check); return () => {} }) })
@@ -1574,6 +1579,24 @@ it('reads the main Session\'s preset from a registry with or without presetForSe
   main = await guard({ select: vi.fn(), presetForSession: () => { throw new Error('no projection') } })
   expect(main(route)).toBeUndefined()
   expect(main(watch)).toMatch(/^This shell waits up to 60 seconds by default/)
+})
+
+it('grants the profile\'s mcp__ tools to the main Session and to workers, and nothing else', async () => {
+  mcpTools = ['mcp__tempo__query', 'mcp__loki__logs', 'mcp__cgscript__run', 'not_mcp']
+  await restart()
+  await runtime.ready
+  // Source kinds are normally registered by plugins, which unit tests do not load.
+  runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
+  // The main Session keeps its seven tools and gains every MCP tool the profile registered.
+  expect(restricts.get(runtime.masterId)?.at(-1)).toEqual({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list',
+    'job_kill', 'mcp__tempo__query', 'mcp__loki__logs', 'mcp__cgscript__run'] })
+  const { sessionId } = await acceptedTicket()
+  const allow = (restricts.get(sessionId)?.at(-1) as { allow: string[] }).allow
+  expect(allow).toEqual(expect.arrayContaining(['mcp__tempo__query', 'mcp__loki__logs', 'mcp__cgscript__run']))
+  // Nothing outside the work list or the mcp__ prefix is let through.
+  expect(allow).not.toContain('ask')
+  expect(allow).not.toContain('todo_write')
+  expect(allow).not.toContain('not_mcp')
 })
 
 it('refuses an ended ticket\'s worker its tools, and restricts the main Session to the tools it may use', async () => {

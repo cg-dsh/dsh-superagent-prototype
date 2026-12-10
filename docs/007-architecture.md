@@ -331,7 +331,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/prompts.ts` | Prompts, `builtInParts`, the built-in parts a team may override, and `promptParts`, the order of a role's prompt sections |
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
-| `src/app/sessions.ts` | Sessions; `promptUsage` pairs the last request's prompt size with its usage event's seq, and `replaceMasterHistory` returns the seq of the replacement event, so Runtime rotates once per request rather than once per delivery |
+| `src/app/sessions.ts` | Sessions; `promptUsage` pairs the last request's prompt size with its usage event's seq, and `replaceMasterHistory` returns the seq of the replacement event, so Runtime rotates once per request rather than once per delivery; its role allowlists keep the profile's `mcp__*` tools, discovered from the agent's tool registry at each bind, for the main Session and for Executors |
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and seeds a new Session with its role's model |
