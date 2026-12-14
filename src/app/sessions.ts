@@ -80,7 +80,13 @@ function profileMcpTools(agent: Agent): string[] {
 }
 /** What the main Session is told when it would wait: what it waits for comes to it, and a waiting step holds back the next. */
 const NO_WAIT = 'Reports, follow_up notices, new candidates and a background job\'s end with its output arrive by themselves as messages; '
-  + 'end the turn instead of waiting for them.'
+  + 'end the turn instead of waiting for them. Background jobs report themselves when they finish, so polling a running job in a loop '
+  + 'is the waiting this rule forbids.'
+/** How soon a second poll of the same still-running job is the loop NO_WAIT forbids; a later check is allowed. */
+const JOB_POLL_WINDOW_MS = 120_000
+/** The refusal for a running job polled again inside the window; the job id says which completion to wait for. */
+const jobPolling = (id: string): string =>
+  `Background job ${id} is still running; its completion arrives as a message — end the turn. ${NO_WAIT}`
 /** What a main Session under `standard` is told when its command would wait the shell's default. */
 const DEFAULT_WAIT = 'This shell waits up to 60 seconds by default: pass timeoutMs of at most 30000, or run_in_background, '
   + 'as a waiting step holds back new candidates.'
@@ -92,6 +98,33 @@ const SLEEP = /(?:^|[;&|({!`\n]|\b(?:do|then|else|elif|if|while|until|time|exec|
  * a command 60 seconds and a job wait lasts 30 seconds by default, so a command needs a timeout or the background, and a
  * job wait its timeout; the router preset ends both after 5 seconds.
  */
+/** What Sessions uses of DSH's job registry: only the jobs a Session owns and whether they still run. */
+interface JobsView { list(caller: string): readonly { id: string; status: string }[] }
+/** Whether `sessionId`'s job `id` is still running, as the job registry the profile provides reports it. */
+function jobRunning(ctx: Context, sessionId: string, id: string): boolean {
+  try {
+    const jobs = ctx.get('jobs') as JobsView | undefined
+    return jobs?.list(sessionId).some(job => job.id === id && (job.status === 'running' || job.status === 'stopping')) === true
+  } catch { return false }
+}
+/**
+ * A guard for one Session's `job_output` calls: the first poll of a running job is allowed, but the same Session polling the
+ * same still-running job again within `JOB_POLL_WINDOW_MS` is refused, because its completion arrives as a message. A
+ * finished job and a different job always pass, and a poll after the window is allowed again for a legitimate later check.
+ */
+function jobPollGuard(ctx: Context, sessionId: string): (execution?: { name: string; arguments: unknown }) => string | undefined {
+  const polled = new Map<string, number>()
+  return execution => {
+    if (!execution || execution.name !== 'job_output') return undefined
+    const id = (execution.arguments as { job_id?: unknown } | undefined)?.job_id
+    if (typeof id !== 'string' || !jobRunning(ctx, sessionId, id)) return undefined
+    const now = Date.now()
+    const last = polled.get(id)
+    polled.set(id, now)
+    return last !== undefined && now - last < JOB_POLL_WINDOW_MS ? jobPolling(id) : undefined
+  }
+}
+
 function noWait({ name, arguments: input }: { name: string; arguments: unknown }, routed: () => boolean): string | undefined {
   const args = (input ?? {}) as { command?: unknown; timeoutMs?: unknown; run_in_background?: unknown; wait?: unknown; timeout_ms?: unknown }
   if (name === 'bash') {
@@ -348,9 +381,10 @@ export class Sessions {
     // The profile's MCP tools are named `mcp__<server>__<tool>`, so an exact-name allowlist must be extended with them.
     const mcp = profileMcpTools(agent)
     this.ctx.logger.info('dsh-superagent: %s session %s gets %d MCP tools', master ? 'main' : 'executor', agent.id, mcp.length)
+    const polling = jobPollGuard(this.ctx, agent.id)
     if (master) {
       binding.disposers.push(agent.ctx.tools.restrict({ allow: [...MASTER_TOOLS, ...mcp] }),
-        agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))))
+        agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent)) ?? polling(execution)))
     } else {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
       binding.disposers.push(...this.workOnly(agent, ticket!.id))
@@ -381,9 +415,11 @@ export class Sessions {
     // The profile's MCP tools join the work tools, discovered afresh for this bind so a later-connected server is not missed.
     const allow = [...WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent)),
       ...profileMcpTools(agent).filter(name => agent.ctx.tools.get(name, parent))]
-    return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(() => {
+    const polling = jobPollGuard(this.ctx, agent.id)
+    return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(execution => {
       const current = store.tickets.get(ticketId)
-      return !current || !liveTicket(current) ? 'Ticket ended; new work needs a new authorized ticket' : undefined
+      if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
+      return polling(execution)
     })]
   }
   /**

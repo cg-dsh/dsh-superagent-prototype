@@ -1540,6 +1540,24 @@ it('refuses the main Session a bash command that runs sleep and a long job wait,
   expect(main({ name: 'job_output', arguments: { job_id: 'j', wait: true, timeout_ms: 30_000 } })).toMatch(/^Reports/)
   expect(main({ name: 'job_output', arguments: { job_id: 'j', wait: true, timeout_ms: 5_000 } })).toBeUndefined()
   expect(main({ name: 'job_output', arguments: { job_id: 'j' } })).toBeUndefined()
+  // Polling the same still-running job again in a loop is refused, with its id; a first poll, another job, a finished job
+  // and the same job after the window are all allowed.
+  const poll = (id: string) => main({ name: 'job_output', arguments: { job_id: id } })
+  const job = jobs.run(runtime.masterId, 'CI')
+  expect(poll(job)).toBeUndefined()
+  expect(poll(job)).toMatch(/^Background job .* is still running; its completion arrives as a message/)
+  const other = jobs.run(runtime.masterId, 'Other')
+  expect(poll(other)).toBeUndefined()
+  jobs.end(job)
+  expect(poll(job)).toBeUndefined()
+  const later = jobs.run(runtime.masterId)
+  expect(poll(later)).toBeUndefined()
+  expect(poll(later)).toMatch(/^Background job /)
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    vi.setSystemTime(Date.now() + 121_000)
+    expect(poll(later)).toBeUndefined()
+  } finally { vi.useRealTimers() }
   // A main Session created before runs under standard, whose shell waits 60 seconds by default and whose job waits last 30:
   // a command without a timeout runs in the background or names one, and a job wait names one.
   ;(agents.get(runtime.masterId) as unknown as { session: { header: { agentPreset: string } } }).session.header = { agentPreset: 'standard' }
@@ -1548,9 +1566,12 @@ it('refuses the main Session a bash command that runs sleep and a long job wait,
   expect(main(timed('gh api repos/acme/widgets/pulls', { timeoutMs: 20_000 }))).toBeUndefined()
   expect(main({ name: 'job_output', arguments: { job_id: 'j', wait: true } })).toMatch(/^Reports/)
   expect(main({ name: 'job_output', arguments: { job_id: 'j', wait: true, timeout_ms: 5_000 } })).toBeUndefined()
-  // A worker waits for its own work as it needs.
+  // A worker waits for its own work as it needs, and its own repeated polls of a running job are refused too.
   const { sessionId } = await acceptedTicket()
   expect(guards.get(sessionId)!(bash('sleep 60'))).toBeUndefined()
+  const workerJob = jobs.run(sessionId, 'tests')
+  expect(guards.get(sessionId)!({ name: 'job_output', arguments: { job_id: workerJob } })).toBeUndefined()
+  expect(guards.get(sessionId)!({ name: 'job_output', arguments: { job_id: workerJob } })).toMatch(/^Background job /)
   // The main Session's role says so.
   expect(masterPrompt).toContain('Worker reports, follow_up notices, new candidates and a background job\'s end, with its output, arrive by themselves as messages')
 })

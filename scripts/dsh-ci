@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Wait for a pull request's CI checks, quietly, and report them once at the end.
+
+A worker should push and end its turn: the deployment observes CI per pull request and wakes the Ticket when a check
+changes, including when everything finishes or one fails. When a worker must know the result before acting, it runs this
+as a background job and ends its turn too; the job's completion message is the report below. It prints nothing on stdout
+while polling, so the completion message is the whole payload.
+
+Usage:
+    dsh-ci [<pr>] [--repo OWNER/NAME] [--timeout SECONDS] [--interval SECONDS]
+
+The pull request defaults to the current branch's (`gh pr view --json number`), so a worker in its worktree runs `dsh-ci`.
+GH is `gh-agent` when it is on PATH (the agent account), else `gh`; set DSH_GH to override it. The checks are read with
+`gh pr checks <pr> --json name,state,bucket,link`, never from human output.
+
+Exit codes:
+    0  every check passed, or only skipped/neutral checks remain
+    1  at least one check failed
+    2  the timeout elapsed with checks still pending
+    3  gh failed, or its answer could not be read
+
+Install (once, from the checkout):
+    ln -sf "$PWD/scripts/dsh-ci" ~/.local/bin/dsh-ci
+"""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+PENDING_STATES = {'PENDING', 'QUEUED', 'IN_PROGRESS', 'WAITING', 'REQUESTED', 'EXPECTED'}
+FAILED_STATES = {'FAILURE', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE'}
+SKIPPED_STATES = {'SKIPPED', 'NEUTRAL'}
+GH_CALL_TIMEOUT = 60
+
+
+def gh_binary() -> str:
+    """The agent's gh when it is installed, else gh; DSH_GH overrides both."""
+    return os.environ.get('DSH_GH') or shutil.which('gh-agent') or shutil.which('gh') or 'gh'
+
+
+def run_gh(gh: str, args: list[str], timeout: float = GH_CALL_TIMEOUT) -> str:
+    """Run gh without a prompt or a terminal, bounded, and return its stdout."""
+    try:
+        result = subprocess.run([gh, *args], capture_output=True, text=True, timeout=timeout,
+                                env={**os.environ, 'GH_PROMPT_DISABLED': '1', 'GH_PAGER': 'cat'})
+    except subprocess.TimeoutExpired:
+        raise SystemExit(f'dsh-ci: gh {args[0]} {args[1] if len(args) > 1 else ""} timed out after {timeout:.0f}s')
+    except OSError as error:
+        raise SystemExit(f'dsh-ci: could not run {gh}: {error}')
+    if result.returncode != 0:
+        detail = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else f'exit {result.returncode}'
+        raise SystemExit(f'dsh-ci: gh {args[0]} {args[1] if len(args) > 1 else ""} failed: {detail}')
+    return result.stdout
+
+
+def pull_number(gh: str, repo: str | None) -> str:
+    """The current branch's pull request number, as gh reports it."""
+    args = ['pr', 'view', '--json', 'number']
+    if repo:
+        args += ['--repo', repo]
+    try:
+        return str(json.loads(run_gh(gh, args))['number'])
+    except (ValueError, KeyError, TypeError):
+        raise SystemExit('dsh-ci: gh did not name the current branch\'s pull request; pass a number')
+
+
+def is_pending(check: dict) -> bool:
+    """A check that has not settled yet; gh's bucket is the summary, its state the fallback."""
+    bucket = str(check.get('bucket') or '').lower()
+    if bucket:
+        return bucket == 'pending'
+    return str(check.get('state') or '').upper() in PENDING_STATES
+
+
+def is_failed(check: dict) -> bool:
+    """A check that failed, from gh's bucket or its state."""
+    return str(check.get('bucket') or '').lower() == 'fail' or str(check.get('state') or '').upper() in FAILED_STATES
+
+
+def is_skipped(check: dict) -> bool:
+    """A check that neither passed nor failed, such as a skipped or neutral check."""
+    return str(check.get('bucket') or '').lower() in ('skipping', 'skip') or str(check.get('state') or '').upper() in SKIPPED_STATES
+
+
+def report(checks: list[dict], timed_out: bool, timeout: int) -> int:
+    """Print one line per check and the summary; returns the exit code."""
+    passed = failed = skipped = pending = 0
+    for check in checks:
+        name = str(check.get('name') or '(unnamed check)')
+        bucket = str(check.get('bucket') or check.get('state') or 'unknown')
+        if is_pending(check):
+            pending += 1
+            print(f'{name}: {bucket}')
+        elif is_failed(check):
+            failed += 1
+            link = check.get('link')
+            print(f'{name}: {bucket}' + (f' {link}' if link else ''))
+        else:
+            if is_skipped(check):
+                skipped += 1
+            else:
+                passed += 1
+            print(f'{name}: {bucket}')
+    summary = f'{passed} passed, {failed} failed, {skipped} skipped'
+    if pending:
+        summary += f', {pending} pending'
+    print(summary)
+    if timed_out:
+        print(f'timed out after {timeout}s')
+        return 2
+    return 1 if failed else 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('pr', nargs='?', help="The pull request number; defaults to the current branch's pull request.")
+    parser.add_argument('--repo', help='owner/name, when the checkout is not a git repository gh can resolve.')
+    parser.add_argument('--timeout', type=int, default=1800, help='Seconds to wait before giving up (default 1800).')
+    parser.add_argument('--interval', type=int, default=20, help='Seconds between reads (default 20).')
+    args = parser.parse_args()
+    if args.timeout < 0 or args.interval < 1:
+        parser.error('--timeout must be at least 0 and --interval at least 1')
+
+    gh = gh_binary()
+    try:
+        pr = args.pr or pull_number(gh, args.repo)
+    except SystemExit as error:
+        print(str(error), file=sys.stderr)
+        return 3
+    checks_args = ['pr', 'checks', pr, '--json', 'name,state,bucket,link']
+    if args.repo:
+        checks_args += ['--repo', args.repo]
+
+    started = time.monotonic()
+    while True:
+        try:
+            output = run_gh(gh, checks_args)
+        except SystemExit as error:
+            print(str(error), file=sys.stderr)
+            return 3
+        try:
+            checks = json.loads(output)
+            if not isinstance(checks, list):
+                raise ValueError('not a list')
+        except ValueError:
+            print('dsh-ci: gh pr checks did not return valid JSON', file=sys.stderr)
+            return 3
+        elapsed = time.monotonic() - started
+        if not any(is_pending(check) for check in checks):
+            return report(checks, False, args.timeout)
+        remaining = args.timeout - elapsed
+        if remaining <= 0:
+            return report(checks, True, args.timeout)
+        time.sleep(min(args.interval, remaining))
+
+
+if __name__ == '__main__':
+    sys.exit(main())
