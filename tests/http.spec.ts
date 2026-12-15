@@ -12,9 +12,12 @@ type Headers = Record<string, string | undefined>
 /** Mount management HTTP routes on a fake web server and return a request helper that includes default panel headers. */
 function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.0.1') {
   let handler: Handler = async () => {}
-  const ctx = { webServer: { host, port: 3082, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } } }
+  let registered: { kind?: string; path?: string; auth?: unknown; handler: Handler } | undefined
+  const ctx = { webServer: { host, port: 3082, register: (route: { kind?: string; path?: string; auth?: unknown; handler: Handler }) => {
+    registered = route; handler = route.handler; return () => {}
+  } } }
   registerHttp(ctx as never, { ready: Promise.resolve(), ...runtime } as unknown as HttpHost)
-  return async (method: string, path: string, body?: unknown, headers: Headers = {}) => {
+  const request = async (method: string, path: string, body?: unknown, headers: Headers = {}) => {
     let status = 0, text = ''
     const chunks = body === undefined ? [] : [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))]
     const sent = Object.fromEntries(Object.entries({ host: '127.0.0.1:3082', 'x-orchestrator-request': '1', ...headers }).filter(([,
@@ -23,6 +26,7 @@ function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.
     await handler(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
     return { status, body: JSON.parse(text) as Record<string, unknown> }
   }
+  return Object.assign(request, { route: () => registered })
 }
 
 it('answers each kind of failure with its own status', async () => {
@@ -83,6 +87,15 @@ it('decodes path parameters and parses each route\'s query', async () => {
   expect(seen).toEqual(['feishu:oc_1:om/root', { filter: { kinds: ['accept', 'reopen'], since: expect.any(String) }, offset: 0, limit: 200 }])
 })
 
+it('declares the permissive auth policy so the bundle same-origin guard handles the management route', async () => {
+  const call = serve({ sessions: { delivery: async () => 'injected' }, engine: { unsubscribe: () => true } })
+  expect(call.route()).toMatchObject({ kind: 'prefix', path: '/orchestrator', auth: 'anonymous' })
+  // An anonymous same-origin request reaches the handler and the route answers it.
+  expect(await call('POST', 'threads/github%3A1/unsubscribe')).toMatchObject({ status: 200 })
+  // The bundle's own guard still rejects a cross-origin request with 403.
+  expect(await call('POST', 'threads/github%3A1/unsubscribe', undefined, { origin: 'http://evil.example' })).toEqual({ status: 403,
+    body: { error: 'Same-origin management request required' } })
+})
 it('answers only a same-origin request from the panel on the loopback address', async () => {
   const call = serve({ sessions: { delivery: async () => 'injected' }, engine: { unsubscribe: () => true } })
   const post = (headers: Headers) => call('POST', 'threads/github%3A1/unsubscribe', undefined, headers)
