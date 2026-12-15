@@ -3,6 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { RoleModel } from '../policy.ts'
+import type { ModelCatalog } from './api.ts'
 
 /** Resolve a configured route through the live provider; catalog membership is not a restriction. */
 export async function resolveRoleModel(ctx: Context, model: RoleModel): Promise<ModelSelection> {
@@ -41,4 +42,33 @@ export async function initializeRoleModel(ctx: Context, agent: Agent, model: Rol
     return () => disposers.forEach(dispose => dispose())
   })
   await ctx.sessionPersistence.flush()
+}
+
+/** Build the panel's model catalog from the live LLM providers: each provider's models and reasoning efforts. */
+export async function modelCatalog(ctx: Context): Promise<ModelCatalog> {
+  const groups: ModelCatalog['groups'] = []
+  const failures: ModelCatalog['failures'] = []
+  for (const provider of ctx.llm.listProviders()) {
+    try {
+      const models = await Promise.all((await ctx.llm.listModels(provider.id)).map(async info => {
+        const base = { id: info.id, name: info.name }
+        try {
+          const resolved = await ctx.llm.resolveModelInfo(provider.id, info.id)
+          return resolved.reasoning
+            ? { ...base, reasoning: { efforts: resolved.reasoning.efforts.map(effort => ({ id: String(effort.id), name: effort.name })) } }
+            : base
+        } catch { return base }
+      }))
+      groups.push({ id: provider.id, name: provider.name, models })
+    } catch (error) {
+      failures.push({ provider: provider.id, error: error instanceof Error ? error.message : String(error) })
+    }
+  }
+  const defaults = ctx.get('agentDefaultModel') as { currentSelection?: () => { provider: string; model: string; reasoningEffort?: string } } | undefined
+  const selection = defaults?.currentSelection?.()
+  return {
+    ...(selection ? { default: { provider: selection.provider, model: selection.model,
+      ...(selection.reasoningEffort ? { reasoningEffort: String(selection.reasoningEffort) } : {}) } } : {}),
+    groups, failures,
+  }
 }

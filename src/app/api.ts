@@ -1,5 +1,4 @@
 /** Type-only management API contract between the web panel and host routes, imported by the panel without bundling host code. */
-import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { PromptConfig, Prompts } from './prompts.ts'
 import type { PromptsView, StateView, TicketPageView } from './http.ts'
 import type { HistoryView } from './settings-history.ts'
@@ -14,6 +13,13 @@ export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as c
 export type TicketFilter = typeof TICKET_FILTERS[number]
 export type ThreadFilter = typeof THREAD_FILTERS[number]
 interface Paged { offset?: number; limit?: number }
+/** Model providers and their selectable models, as the panel's settings form shows them. */
+export interface ModelCatalog {
+  /** DSH's configured default selection, when the agent-default service provides one. */
+  default?: { provider: string; model: string; reasoningEffort?: string }
+  groups: { id: string; name: string; models: { id: string; name: string; reasoning?: { efforts: { id: string; name: string }[] } }[] }[]
+  failures: { provider: string; error: string }[]
+}
 /** Whether a context update was already injected into the main Session or is still pending delivery. */
 type Delivery = 'injected' | 'pending'
 

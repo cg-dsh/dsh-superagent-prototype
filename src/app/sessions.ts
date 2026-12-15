@@ -1,6 +1,5 @@
 /** Lifecycle, prompt/tool/skill decoration, message delivery, and budget retry tracking for orchestrator and worker DSH sessions. */
 import type { Context } from '@deepseek-ai/cordis'
-import { foldSurface } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
@@ -73,8 +72,8 @@ const MASTER_TOOLS = ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_
  */
 function profileMcpTools(agent: Agent): string[] {
   try {
-    const registry = agent.ctx.tools as { schemas?: (scope?: object) => { name: string }[] }
-    const names = (registry.schemas?.(agent) ?? []).map(tool => tool.name).filter(name => name.startsWith('mcp__'))
+    // DSH 0.3 lists the tools a scope sees with getAll(scope); the 0.2 schemas(scope) method is gone.
+    const names = agent.ctx.tools.getAll(agent).map(tool => tool.name).filter(name => name.startsWith('mcp__'))
     return [...new Set(names)]
   } catch { return [] }
 }
@@ -234,7 +233,7 @@ export class Sessions {
     if ('error' in resolved) return undefined
     const session = resolved.agent.session
     const events = session.snapshotEvents()
-    const nodes = foldSurface(events).nodes
+    const nodes = session.surface.nodes
     const bySeq = new Map(events.map(event => [event.seq, event]))
     // Node 0 is the system prompt, and a user message may not shadow it: keep it and replace everything after it.
     const head = nodes.findIndex(seq => bySeq.get(seq)?.type !== 'system/message')
