@@ -29,7 +29,10 @@ Decision: **one GitHub source, several repositories** (option B), because the ag
   a Trigger from another repository addresses `github:owner/name#n`, and `bindThread`/`threadClosed` use that same id.
 - **Per-Ticket `DSH_SUPERAGENT_GITHUB_REPOSITORY`** comes from the Ticket's own thread, so prepare clones and checks out
   the repository the work belongs to; a Ticket that did not start on GitHub uses the primary.
-  The Executor's PR read and claim use the same repository.
+- **A Ticket's PR may be in any watched repository**: `observePull` and `claimPull` bind an agent PR by the Ticket name in
+  the branch without requiring the Ticket's Issue repository, and the bound Thread carries the PR's repository. The
+  Executor's report locates the PR across the watched repositories. PR-side reads and writes (polling, checks, approvals,
+  merges) use the PR's repository; Issue-side board moves, Issue status and sub-issues use the Issue's repository.
 - The panel edits the further repositories as a textarea, one `owner/name` per line.
 - **Every read resolves the repository from the thread id it is given**: the Eval's thread window and repository-file reads
   (`githubThreadContext`, `admissionContext`), a worker's `github/…` originals, pull-request reads and claims, and branch
@@ -46,8 +49,8 @@ Decision: **one GitHub source, several repositories** (option B), because the ag
   problem.
 - **A human approval moves the board too**: an `APPROVED` review by someone other than the agent on a pull request a
   Ticket follows moves every Issue that Ticket covers — its followed Issue Threads as well as its Channel Issues,
-  deduplicated — in the pull request's repository, with the facts on the pull request's Thread. A `github-approval:<thread>:<review id>`
-  marker makes each review act once, and a later merge is idempotent.
+  deduplicated and each in the repository its own Thread names — with the facts on the pull request's Thread. A
+  `github-approval:<thread>:<review id>` marker makes each review act once, and a later merge is idempotent.
 - **A bound pull request links the Issues it covers as sub-issues**: GitHub refuses PR↔Issue relationships, so the
   Ticket's own Issue becomes the parent of every other covered Issue in the same repository, marked once per pair by
   `github-subissue:<parent thread>:<child number>`. An Issue that already has a parent is left alone.
@@ -98,14 +101,14 @@ independent view of what it owes.
 | `pollChecks(ctx, round, number, pr)` | the scoped context's repository; the PR was read through it |
 | `failed(ctx, round, thread, error)` | the thread id, which names the repository |
 | notification reads | `notification.repository.full_name` |
-| Ticket pull requests | the thread ids on the Ticket's `follows` |
+| Ticket pull requests (`pullRefsOf`, `pollTicketPulls`) | each followed PR thread's own repository, read through that repository's scoped context |
+| bind an agent PR (`observePull`, `claimPull`) | the PR's repository, by the Ticket name in the branch, whatever repository the Ticket's Issue lives in |
 | the Execution environment | the Ticket's originating thread |
 | accept-time Issue status and project move (`acceptedTask`) | the Issue of the Ticket's origin Trigger, through `issueTarget` |
 | merge-time project move and Issue status (`moveToStatus`) | each Issue's channel thread, with the facts on the pull request's thread |
-| approval-time project move and Issue status (`approvePull`) | the pull request's thread, with every Issue its Tickets follow or channel |
-| PR sub-issue link (`relatePull`) | the pull request's own repository: the Ticket's Issue is the parent of its covered Issues |
+| approval-time project move and Issue status (`approvePull`) | each covered Issue's own thread, with the facts on the pull request's thread |
+| PR sub-issue link (`relatePull`) | the Ticket's Issue repository: the Ticket's Issue is the parent of its covered Issues in that repository |
 | Issue timeline sub-issue link (`scanIssueRelations`) | the Issue thread's own repository, from its cross-referenced Issues |
-| PR relationship (`relatePull`) | the pull request's own repository, with its Ticket's followed Issue Threads and Channel Issues in that repository |
 
 ## Per-Ticket reconciliation: the ladder
 

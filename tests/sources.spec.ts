@@ -1537,13 +1537,107 @@ describe('watching more than one GitHub repository', () => {
     expect(claimPull(context, 't2', { ...agentsPull(44, 'agent/fix-2'), head: { sha: 'abc', ref: 'agent/fix-2',
       repo: { full_name: 'acme/widgets' } } })).toBeUndefined()
     expect(h.store.tickets.get('t2')!.follows).toEqual([{ thread: 'github:44', own: true }])
-    // A ticket of another repository with the same branch name is no candidate for this repository's PR.
+    // The branch names the Ticket, whatever repository its Issue lives in; another branch name does not match it.
     h.store.tickets.save({ ...openTicket('t3'), execution: execution('fix-3'),
       channels: [githubChannel(13, 'https://github.com/acme/gadgets/issues/13', 'acme/gadgets#13')] })
-    h.store.tickets.save({ ...openTicket('t4'), execution: execution('fix-3') })
+    h.store.tickets.save({ ...openTicket('t4'), execution: execution('fix-4') })
     await observePull(gadgets, agentPullIn(45, 'acme/gadgets', 'agent/fix-3'))
     expect(h.store.tickets.get('t3')!.follows).toEqual([{ thread: 'github:acme/gadgets#45', own: true }])
     expect(h.store.tickets.get('t4')).not.toHaveProperty('follows')
+    h.store.close()
+  })
+
+  it('binds and polls a Ticket\'s PR in another watched repository, keeping Issue state in the Issue repository', async () => {
+    const h = host({ deployment: deploymentOf() })
+    h.store.saveSettings({ ...h.store.settings(), sources: { ...h.store.settings().sources,
+      github: { enabled: true, config: { repository: 'acme/widgets', repositories: ['acme/gadgets'] } } } })
+    const context = h.context(githubKind)
+    const gadgets = context.scope!('acme/gadgets')
+    h.store.tickets.save({ ...openTicket('t1'), execution: execution('fix-1'),
+      channels: [githubChannel(1507, 'https://github.com/acme/widgets/issues/1507')] })
+    const base = (number: number, login = 'agent-bot'): Pull => ({ ...agentsPull(number, 'agent/fix-1'),
+      id: number * 100, title: 'Cross repo fix', html_url: `https://github.com/acme/gadgets/pull/${number}`,
+      user: { login }, head: { sha: 'abc', ref: 'agent/fix-1', repo: { full_name: 'acme/gadgets' } } })
+    await observePull(gadgets, base(97))
+    const bound = h.store.tickets.get('t1')!
+    expect(bound.follows).toEqual([{ thread: 'github:acme/gadgets#97', own: true }])
+    expect(h.store.threads.get('github:acme/gadgets#97')).toMatchObject({ subscriptions: ['t1'], meta: { isPr: true } })
+    // A human's PR with a matching-looking branch in another repository never binds.
+    h.store.tickets.save({ ...openTicket('t2'), execution: execution('fix-2'),
+      channels: [githubChannel(1508, 'https://github.com/acme/widgets/issues/1508')] })
+    await observePull(gadgets, { ...base(98, 'carol'), head: { sha: 'abc', ref: 'agent/fix-2', repo: { full_name: 'acme/gadgets' } } })
+    expect(h.store.tickets.get('t2')).not.toHaveProperty('follows')
+    const issue = (number: number) => ({ id: number, number, title: 'Issue', body: '', state: 'open', created_at: '2026-09-09T00:00:00Z',
+      updated_at: '2026-09-09T00:00:00Z', html_url: `https://github.com/acme/widgets/issues/${number}`, user: { login: 'alice' }, pull_request: null })
+    const reads = requests({
+      notifications: [],
+      'repos/acme/gadgets/pulls/97': base(97),
+      'repos/acme/gadgets/commits/abc/check-runs': { check_runs: [] },
+      'repos/acme/gadgets/commits/abc/statuses': [],
+      'repos/acme/gadgets/issues/97/comments': [], 'repos/acme/gadgets/pulls/97/comments': [], 'repos/acme/gadgets/pulls/97/reviews': [],
+      'repos/acme/widgets/issues/1507': issue(1507), 'repos/acme/widgets/issues/1508': issue(1508),
+    })
+    await pollRound(h)
+    expect(reads).toContain('repos/acme/gadgets/pulls/97')
+    expect(reads).not.toContain('repos/acme/widgets/pulls/97')
+    expect(reads.some(path => path.startsWith('repos/acme/gadgets/commits/abc/'))).toBe(true)
+    expect(reads).toContain('repos/acme/widgets/issues/1507')
+    expect(reads).not.toContain('repos/acme/gadgets/issues/1507')
+    h.store.close()
+  })
+
+  it('moves the Issue-side repository on the merge of a PR in another watched repository', async () => {
+    const h = host({ deployment: deploymentOf() })
+    h.store.saveSettings({ ...h.store.settings(), sources: { ...h.store.settings().sources,
+      github: { enabled: true, config: { repository: 'acme/widgets', repositories: ['acme/gadgets'] } } } })
+    const gadgets = h.context(githubKind).scope!('acme/gadgets')
+    h.store.tickets.save({ ...openTicket('t1'), execution: execution('fix-1'),
+      channels: [githubChannel(1507, 'https://github.com/acme/widgets/issues/1507')] })
+    const base: Pull = { ...agentsPull(97, 'agent/fix-1'), id: 9700, title: 'Cross repo fix',
+      html_url: 'https://github.com/acme/gadgets/pull/97', user: { login: 'agent-bot' },
+      head: { sha: 'abc', ref: 'agent/fix-1', repo: { full_name: 'acme/gadgets' } } }
+    await observePull(gadgets, base)
+    const calls: string[][] = []
+    vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+      calls.push(args)
+      const path = args[1]!
+      if (path === 'graphql') {
+        const query = args.find(arg => arg.startsWith('query=')) ?? ''
+        if (query.includes('projectItems')) return JSON.stringify({ data: { repository: { issue: { number: 1507,
+          projectItems: { nodes: [{ id: 'item-1507', project: { id: 'project-1', number: 1, title: 'Catglobe issues' },
+            fieldValues: { nodes: [{ name: 'Backlog', optionId: 'backlog', field: { id: 'field-1', name: 'Status',
+              options: [{ id: 'backlog', name: 'Backlog' }, { id: 'testing', name: 'Testing/Waiting for test' }] } }] } }] } } } } })
+        return JSON.stringify({})
+      }
+      if (path === 'repos/acme/widgets/issues/1507' && !args.includes('PATCH')) return JSON.stringify({ state: 'open',
+        status: { name: 'In progress', category: 'started' } })
+      return JSON.stringify({})
+    })
+    await observePull(gadgets, { ...base, state: 'closed', merged: true, merged_at: new Date().toISOString() })
+    const patches = calls.filter(args => args.includes('PATCH')).map(args => args[1])
+    expect(patches).toEqual(['repos/acme/widgets/issues/1507'])
+    expect(calls.some(args => args[1]?.startsWith('repos/acme/gadgets/'))).toBe(false)
+    const facts = h.store.threads.get('github:acme/gadgets#97')!.meta.facts as Record<string, { value: unknown }>
+    expect(facts.projectStatus).toMatchObject({ value: 'Project: Backlog → Testing/Waiting for test' })
+    expect(facts.issueStatus).toMatchObject({ value: 'Issue: In review' })
+    h.store.close()
+  })
+
+  it('links covered Issues under the Issue repository when the bound PR is in another repository', async () => {
+    const h = host({ deployment: deploymentOf() })
+    const gadgets = h.context(githubKind).scope!('acme/gadgets')
+    h.store.tickets.save({ ...openTicket('t1'), execution: execution('fix-1'),
+      follows: [{ thread: 'github:acme/gadgets#97', own: true }, { thread: 'github:1508', own: false }],
+      channels: [githubChannel(1507, 'https://github.com/acme/widgets/issues/1507')] })
+    const reads = requests({
+      'repos/acme/widgets/issues/1508': { id: 150800, state: 'open', parent: null },
+      'repos/acme/widgets/issues/1507/sub_issues': {},
+    })
+    await relatePull(gadgets, 't1', { ...openPull(97), id: 9700,
+      head: { sha: 'abc', ref: 'agent/fix-1', repo: { full_name: 'acme/gadgets' } } })
+    expect(reads).toEqual(expect.arrayContaining(['repos/acme/widgets/issues/1508', 'repos/acme/widgets/issues/1507/sub_issues']))
+    expect(reads.every(path => path.startsWith('repos/acme/widgets/'))).toBe(true)
+    expect(h.store.get(KV.github.subIssue('1507', 1508))).toBe(true)
     h.store.close()
   })
 

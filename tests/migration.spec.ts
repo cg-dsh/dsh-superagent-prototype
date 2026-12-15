@@ -587,25 +587,33 @@ it('removes the abandoned relates_to facts once, and leaves every other fact', (
   const relates = (value: string, problem = false) => ({ label: { zh: '关联 Issue', en: 'Relates to' }, value, ...problem ? { problem: true } : {} })
   const unrelated = { label: { zh: '项目状态', en: 'Project status' }, value: 'Project: Backlog → Testing/Waiting for test' }
   const refused = relates('failed: gh: An error occurred: Source issue may only be an issue (HTTP 422)', true)
+  const targetRefused = relates('failed: gh: An error occurred while adding the related issue to the issue. Validation failed: Target issue may only be an issue (HTTP 422)', true)
   const db = new DatabaseSync(path)
+  // A state directory from the earlier cleanup: its marker is 1, so the bumped repair must run again.
   db.prepare('DELETE FROM kv WHERE key = ?').run(KV.maintenance.relatesPullFacts)
+  db.prepare('INSERT INTO kv VALUES (?,?)').run(KV.maintenance.relatesPullFacts, JSON.stringify(1))
   db.prepare('INSERT INTO thread VALUES (?,?)').run('github:5', JSON.stringify(thread('github:5', { relates: refused, projectStatus: unrelated })))
   db.prepare('INSERT INTO thread VALUES (?,?)').run('github:6', JSON.stringify(thread('github:6', { relates: relates('Not found on GitHub') })))
+  db.prepare('INSERT INTO thread VALUES (?,?)').run('github:7', JSON.stringify(thread('github:7', { relates: targetRefused, projectStatus: unrelated })))
   db.close()
 
   const store = new Store(path)
   expect(store.threads.get('github:5')!.meta.facts).toEqual({ projectStatus: unrelated })
   expect(store.threads.get('github:6')!.meta.facts).toEqual({})
+  expect(store.threads.get('github:7')!.meta.facts).toEqual({ projectStatus: unrelated })
   expect(store.get(KV.maintenance.relatesPullFacts)).toBe(RELATES_PULL_FACTS_REPAIR)
   store.close()
 
   // The marker is durable: a later open and a direct call leave a fact that came back alone.
   const after = new DatabaseSync(path)
   after.prepare('UPDATE thread SET value = ? WHERE key = ?').run(JSON.stringify(thread('github:6', { relates: refused })), 'github:6')
+  after.prepare('UPDATE thread SET value = ? WHERE key = ?').run(JSON.stringify(thread('github:7', { relates: targetRefused })), 'github:7')
   after.close()
   const again = new Store(path)
   expect(again.threads.get('github:6')!.meta.facts).toEqual({ relates: refused })
+  expect(again.threads.get('github:7')!.meta.facts).toEqual({ relates: targetRefused })
   dropPullRelationFacts(again)
   expect(again.threads.get('github:6')!.meta.facts).toEqual({ relates: refused })
+  expect(again.threads.get('github:7')!.meta.facts).toEqual({ relates: targetRefused })
   again.close()
 })

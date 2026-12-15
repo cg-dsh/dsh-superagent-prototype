@@ -757,7 +757,7 @@ export async function pollTicketPulls(ctx: SourceContext, signal?: AbortSignal, 
   const repository = primaryOf(ctx)
   const work = dueTickets(ctx, round).flatMap(ticket => pullRefsOf(ticket, repository, true)
     .filter(ref => sameRepository(ref.repository, ctx.repository))
-    .map(ref => ({ ticket, thread: threadIdOf(ctx, ref.number), number: ref.number })))
+    .map(ref => ({ ticket, thread: githubThreadId(ref.repository, ref.number, repository), number: ref.number })))
   // A pull request several Tickets follow is read once; each Ticket still records what it saw.
   const numbers = new Map(work.map(item => [item.thread, item.number]))
   const seen = new Map<string, string>()

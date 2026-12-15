@@ -59,12 +59,13 @@ export function clearStaleStatusFacts(store: Store): void {
 }
 
 /** The version of the abandoned pull-request relationship fact cleanup; bump it to run again on a state directory. */
-export const RELATES_PULL_FACTS_REPAIR = 1
+export const RELATES_PULL_FACTS_REPAIR = 2
 /**
  * Removes the `Relates to` facts an earlier build wrote while trying GitHub's `relates_to` with pull requests. That API
- * refuses pull requests by design (`Source issue may only be an issue`), and the `Not found on GitHub` answers it left for
- * the same attempts describe a mechanism this version no longer uses; the hierarchy now uses sub-issue links instead. The
- * KV marker makes it one pass per state directory.
+ * refuses pull requests by design (`Source issue may only be an issue` in the source direction, `Target issue may only be
+ * an issue` in the reverse direction), and the `Not found on GitHub` answers it left for the same attempts describe a
+ * mechanism this version no longer uses; the hierarchy now uses sub-issue links instead. The KV marker makes it one pass
+ * per state directory; version 2 extends the matcher to the target direction and reruns on state directories marked 1.
  */
 export function dropPullRelationFacts(store: Store): void {
   if (store.get(KV.maintenance.relatesPullFacts) === RELATES_PULL_FACTS_REPAIR) return
@@ -78,7 +79,8 @@ export function dropPullRelationFacts(store: Store): void {
       const label = value.label
       const relates = isObject(label) ? label.en === 'Relates to' : label === 'Relates to'
       if (!relates) continue
-      const refused = value.value.startsWith('failed:') && value.value.includes('Source issue may only be an issue')
+      const refused = value.value.startsWith('failed:')
+        && (value.value.includes('Source issue may only be an issue') || value.value.includes('Target issue may only be an issue'))
       if (!refused && value.value !== 'Not found on GitHub') continue
       delete next[id]
       changed = true

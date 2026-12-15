@@ -2,13 +2,38 @@
 import { z } from 'zod'
 import { liveTicket, type EngineForExecutor, type Ticket } from '../../core/index.ts'
 import { IM_WORDS } from '../../infra/text.ts'
-import { claimPull, readPull, relatePull, ticketRepository } from '../../sources/github-pull.ts'
+import { agentPull, claimPull, pullRefsOf, readPull, relatePull, ticketBranch, ticketRepository, type Pull } from '../../sources/github-pull.ts'
+import { sameRepository } from '../../sources/github-thread.ts'
 import type { SourceContext } from '../../sources/host.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
 import type { Store } from '../store.ts'
 import { reportRelay, threadFollowedNotice } from '../notices.ts'
 import type { Sessions } from '../sessions.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
+
+/** Locates a reported PR in any watched repository: a followed PR thread first, then the Ticket's Issue repository, then the rest. */
+async function readReportPull(host: ExecutorToolsHost, ticket: Ticket, number: number, signal: AbortSignal):
+  Promise<{ github: SourceContext; pull: Pull } | undefined> {
+  const primary = host.github.deployment.repository
+  const followed = pullRefsOf(ticket, primary).find(ref => ref.number === number)?.repository
+  const repositories = [followed, ticketRepository(ticket, primary), primary, ...host.github.deployment.repositories]
+    .filter((name): name is string => typeof name === 'string')
+  const names: string[] = []
+  for (const name of repositories) if (!names.some(item => sameRepository(item, name))) names.push(name)
+  let firstError: unknown
+  let fallback: { github: SourceContext; pull: Pull } | undefined
+  for (const name of names) {
+    const github = host.github.scope?.(name) ?? host.github
+    let pull: Pull
+    try { pull = await readPull(github, number, signal) } catch (error) { firstError ??= error; continue }
+    // A branch-matching agent PR wins over an unrelated PR with the same number in another repository.
+    if (agentPull(pull, host.github.deployment, name) && ticketBranch(ticket, pull.head.ref)) return { github, pull }
+    if (!fallback || sameRepository(name, ticketRepository(ticket, primary))) fallback = { github, pull }
+  }
+  if (fallback) return fallback
+  if (firstError !== undefined) throw firstError
+  return undefined
+}
 
 export interface ExecutorToolsHost {
   readonly engine: Pick<EngineForExecutor, 'report' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext'>
@@ -22,10 +47,6 @@ export interface ExecutorToolsHost {
 
 export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
   const ticketId = ticket.id
-  // A Ticket's pull requests are read in the repository its own thread belongs to; a Ticket that started elsewhere
-  // (such as in Feishu) has none of its own, and the agent opens its PR in the primary repository.
-  const repository = ticketRepository(ticket, host.github.deployment.repository)
-  const github = host.github.scope?.(repository) ?? host.github
   return [
     readTool('Read one page of a resource of this ticket that the resource parameter lists. Follow next_offset, and next_resource where a page names one.',
       true, (resource, offset, limit, signal) => readResource(host.resources, resource, offset, limit, ticketId, signal)),
@@ -83,13 +104,14 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         summary: z.string().min(1),
         human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
         question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
-        pr_number: z.number().int().positive().nullish().describe(`The ticket's PR: its source PR, or one by ${github.deployment.github.login} from a branch named after this ticket (DSH_SUPERAGENT_NAME).`),
+        pr_number: z.number().int().positive().nullish().describe(`The ticket's PR: its source PR, or one by ${host.github.deployment.github.login} from a branch named after this ticket (DSH_SUPERAGENT_NAME).`),
         reply_to_trigger_id: z.string().optional().describe('The explicit human question this report answers; never for ordinary progress.'),
       }).strict(),
       execute: async (args, signal) => {
         const current = host.store.tickets.get(ticketId)
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
-        const pull = args.pr_number != null ? await readPull(github, args.pr_number, signal) : undefined
+        const located = args.pr_number != null ? await readReportPull(host, current, args.pr_number, signal) : undefined
+        const pull = located?.pull, github = located?.github ?? host.github
         // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
         const result = host.store.atomic(() => {
           const refused = pull && claimPull(github, ticketId, pull)
