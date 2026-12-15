@@ -1,6 +1,7 @@
 /** Resolves and seeds per-role default models on newly created sessions without mutating the global DSH default. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-agent-default-model'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { RoleModel } from '../policy.ts'
 import type { ModelCatalog } from './api.ts'
@@ -64,8 +65,7 @@ export async function modelCatalog(ctx: Context): Promise<ModelCatalog> {
       failures.push({ provider: provider.id, error: error instanceof Error ? error.message : String(error) })
     }
   }
-  const defaults = ctx.get('agentDefaultModel') as { currentSelection?: () => { provider: string; model: string; reasoningEffort?: string } } | undefined
-  const selection = defaults?.currentSelection?.()
+  const selection = ctx.get('agentDefaultModel')?.currentSelection()
   return {
     ...(selection ? { default: { provider: selection.provider, model: selection.model,
       ...(selection.reasoningEffort ? { reasoningEffort: String(selection.reasoningEffort) } : {}) } } : {}),

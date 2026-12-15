@@ -1,9 +1,12 @@
 /** Lifecycle, prompt/tool/skill decoration, message delivery, and budget retry tracking for orchestrator and worker DSH sessions. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-agent-preset-registry'
+import type {} from '@deepseek-ai/dsh-jobs'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-session-projection'
 import { dirname } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
@@ -97,13 +100,11 @@ const SLEEP = /(?:^|[;&|({!`\n]|\b(?:do|then|else|elif|if|while|until|time|exec|
  * a command 60 seconds and a job wait lasts 30 seconds by default, so a command needs a timeout or the background, and a
  * job wait its timeout; the router preset ends both after 5 seconds.
  */
-/** What Sessions uses of DSH's job registry: only the jobs a Session owns and whether they still run. */
-interface JobsView { list(caller: string): readonly { id: string; status: string }[] }
 /** Whether `sessionId`'s job `id` is still running, as the job registry the profile provides reports it. */
 function jobRunning(ctx: Context, sessionId: string, id: string): boolean {
   try {
-    const jobs = ctx.get('jobs') as JobsView | undefined
-    return jobs?.list(sessionId).some(job => job.id === id && (job.status === 'running' || job.status === 'stopping')) === true
+    const jobs = ctx.get('jobs')
+    return jobs?.list(sessionId as SessionId).some(job => job.id === id && (job.status === 'running' || job.status === 'stopping')) === true
   } catch { return false }
 }
 /**
@@ -176,8 +177,7 @@ export class Sessions {
         const ticketId = ticketOfSession(sessionId), agent = ctx.agents.get(sessionId as SessionId)
         const ours = sessionId === this.host.masterId() ? ROUTER_PRESET : ticketId && this.host.store.tickets.get(ticketId) ? WORKER_PRESET : undefined
         if (!ours || preset === ours || !agent) return
-        const presets = child.get('agentPresets') as { select(agent: Agent, preset: string): Promise<string> }
-        presets.select(agent, ours).catch(() => {})
+        child.get('agentPresets')?.select(agent, ours).catch(() => {})
       })
     })
     ctx.on('agent/status', ({ agent, status }) => {
@@ -395,8 +395,8 @@ export class Sessions {
    */
   private routed(agent: Agent): boolean {
     try {
-      const presets = this.ctx.get('agentPresets') as { presetForSession?: (session: Agent['session']) => string | null } | undefined
-      const projections = this.ctx.get('sessionProjections') as { stateOf?: (session: Agent['session'], key: string) => unknown } | undefined
+      const presets = this.ctx.get('agentPresets')
+      const projections = this.ctx.get('sessionProjections')
       const selected = typeof presets?.presetForSession === 'function' ? presets.presetForSession(agent.session)
         : projections?.stateOf?.(agent.session, 'agentPreset')
       return (selected ?? agent.session.header.agentPreset) === ROUTER_PRESET

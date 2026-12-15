@@ -4,21 +4,9 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { JobId, JobRegistry } from '@deepseek-ai/dsh-jobs'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-
-/** What the Executor uses of DSH's job registry: the jobs a Session can see, their events, a wait for one and a kill. */
-interface Jobs {
-  list(caller: string): readonly { id: string; owner?: string; status: string; label?: string }[]
-  wait(id: string, timeoutMs: number, caller: string, signal?: AbortSignal): Promise<{ status: string }>
-  kill(id: string, caller: string, reason?: string): unknown
-  readonly events: { subscribe(filter: { owner: string }, listener: (event: { type: string }) => void): () => void }
-}
-/** What the Executor uses of DSH's subagents: joining a worker's subagents that work, its subagents, and releasing them. */
-interface Subagents {
-  waitForChildren(parent: Agent): Promise<boolean>
-  listChildren(parentSessionId: string): Promise<readonly { id: string }[]>
-  drainChildren(parent: Agent, childIds: readonly string[]): Promise<void>
-}
+import type {} from '@deepseek-ai/dsh-subagent'
 /** How long a stop waits for a killed job to end, collecting its end so the worker is not woken to hear of it. */
 const KILL_WAIT_MS = 10_000
 /** How long a release of subagents may take; it can hold up a shutdown, so DSH's own callers bound it too. */
@@ -26,12 +14,12 @@ const DRAIN_LIMIT_MS = 10_000
 /** How long one wait that collects a job's end runs; one that ends with the job running is followed by the next. */
 const COLLECT_WAIT_MS = 10 * 60_000
 
-const registry = (ctx: Context): Jobs | undefined => ctx.get('jobs') as Jobs | undefined
-const subagentsOf = (ctx: Context): Subagents | undefined => ctx.get('subagents') as Subagents | undefined
+const registry = (ctx: Context): JobRegistry | undefined => ctx.get('jobs')
+const subagentsOf = (ctx: Context) => ctx.get('subagents')
 const running = (status: string) => status === 'running' || status === 'stopping'
 /** The jobs the Session owns that run, but those in `except`, such as the ones left to a person. */
-const owned = (jobs: Jobs, sessionId: string, except?: ReadonlySet<string>) =>
-  jobs.list(sessionId).filter(job => job.owner === sessionId && running(job.status) && !except?.has(job.id))
+const owned = (jobs: JobRegistry, sessionId: string, except?: ReadonlySet<string>) =>
+  jobs.list(sessionId as SessionId).filter(job => job.owner === sessionId && running(job.status) && !except?.has(job.id))
 /** `work`, or false once `signal` aborts or `ms` pass first. */
 export function until<T>(work: Promise<T>, signal?: AbortSignal, ms?: number): Promise<T | false> {
   if (signal?.aborted) return Promise.resolve(false)
@@ -46,10 +34,10 @@ export function until<T>(work: Promise<T>, signal?: AbortSignal, ms?: number): P
 export const cancelled = new WeakSet<Agent>()
 /** The pending join of each worker's subagents, which DSH cannot cancel, so a later look joins the same one. */
 const joins = new WeakMap<Agent, Promise<boolean>>()
-function childrenEnd(subagents: Subagents, agent: Agent): Promise<boolean> {
+function childrenEnd(subagents: NonNullable<ReturnType<typeof subagentsOf>>, agent: Agent): Promise<boolean> {
   let join = joins.get(agent)
   if (!join) {
-    join = subagents.waitForChildren(agent).finally(() => { joins.delete(agent) })
+    join = subagents.waitForTreeWork(agent).finally(() => { joins.delete(agent) })
     joins.set(agent, join)
   }
   return join
@@ -78,7 +66,7 @@ function jobsEnd(ctx: Context, sessionId: string, signal: AbortSignal, except?: 
     }
     const aborted = () => { done(false) }
     // Only an end can leave no job running; a job's output does not.
-    const unsubscribe = jobs.events.subscribe({ owner: sessionId }, event => {
+    const unsubscribe = jobs.events.subscribe({ owner: sessionId as SessionId }, event => {
       if ((event.type === 'settled' || event.type === 'removed') && !owned(jobs, sessionId, except).length) done(true)
     })
     signal.addEventListener('abort', aborted, { once: true })
@@ -112,8 +100,8 @@ export async function killJobs(ctx: Context, sessionId: string, reason: string, 
   const live = jobs ? owned(jobs, sessionId, except) : []
   const failures: unknown[] = []
   // The waits start before the kills, so each end counts as collected.
-  const collected = live.map(job => jobs!.wait(job.id, KILL_WAIT_MS, sessionId).catch(() => undefined))
-  for (const job of live) try { jobs!.kill(job.id, sessionId, reason) } catch (error) { failures.push(error) }
+  const collected = live.map(job => jobs!.wait(job.id as JobId, KILL_WAIT_MS, sessionId as SessionId).catch(() => undefined))
+  for (const job of live) try { jobs!.kill(job.id as JobId, sessionId as SessionId, reason) } catch (error) { failures.push(error) }
   await Promise.all(collected)
   if (failures.length) throw new AggregateError(failures, `Killing the shell jobs of ${sessionId} failed`)
 }
@@ -126,7 +114,7 @@ export async function collectJob(ctx: Context, sessionId: string, job: { id: str
   Promise<{ name: string; status: string } | undefined> {
   const jobs = registry(ctx)
   while (jobs && !signal.aborted) {
-    const view = await jobs.wait(job.id, COLLECT_WAIT_MS, sessionId, signal).catch(() => undefined)
+    const view = await jobs.wait(job.id as JobId, COLLECT_WAIT_MS, sessionId as SessionId, signal).catch(() => undefined)
     if (!view) return undefined
     if (!running(view.status)) return { name: job.name, status: view.status }
   }
@@ -134,17 +122,19 @@ export async function collectJob(ctx: Context, sessionId: string, job: { id: str
 }
 
 /**
- * Release the worker's live subagents, for a bounded time. DSH delivers each one's end to the worker before the release
- * returns, which wakes it, so the worker's turn is cancelled after, keeping its inbox when `keepInbox`, and the stop ends
- * with that turn. Its Session still admits subagents.
+ * Stop the worker's live subagents, for a bounded time. DSH 0.3 drains the whole subtree and closes subagent admission
+ * below this parent until the Agent leaves the registry; it delivers each end to the worker before the release returns,
+ * which wakes it, so the worker's turn is cancelled after, keeping its inbox when `keepInbox`, and the stop ends with that
+ * turn.
  */
 export async function stopSubagents(ctx: Context, agent: Agent, keepInbox = false): Promise<void> {
   const subagents = subagentsOf(ctx)
   if (!subagents) return
   // The catalog lists every subagent the Session had; one that ended has no agent.
-  const live = (await subagents.listChildren(agent.id)).map(child => child.id).filter(id => ctx.agents.get(id as SessionId))
+  const live = (await subagents.listDescendants(agent.id))
+    .filter(entry => entry.kind === 'child' && ctx.agents.get(entry.id))
   if (!live.length) return
-  try { await until(subagents.drainChildren(agent, live), undefined, DRAIN_LIMIT_MS) }
+  try { await until(subagents.drainDescendants([agent]), undefined, DRAIN_LIMIT_MS) }
   finally {
     if (agent.status !== 'idle') cancelled.add(agent)
     agent.cancel({ kind: 'user' }, { keepInbox })
