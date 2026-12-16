@@ -60,7 +60,9 @@ Decision: **one GitHub source, several repositories** (option B), because the ag
   nothing is linked. A cross-referenced PR in any watched repository is also attached as a context Thread to every
   open Ticket linked to that Issue Thread (its channels, follows, context links or subscriptions), through
   `followForContext`, with the qualified PR thread and its `state` read once through the `github-pull-facts` guard; the
-  Ticket still follows only its own PR threads.
+  Ticket still follows only its own PR threads. That context-PR propagation has its own marker
+  `github-context-pr-scan:<issue thread>` and runs when it is unset even if the sub-issue scan already ran; the timeline
+  is read once when either scan is due, within the same three-per-round budget and newest-first order.
 ## The layer beneath: every read is scoped to one repository
 
 `Commands.api(path, ...)` resolves the path under `repos/<commands.repository>/`, and every repository-scoped GitHub read

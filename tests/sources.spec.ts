@@ -616,11 +616,53 @@ describe('github source', () => {
     expect(h.store.get(KV.github.pullFacts('acme/gadgets#578'))).toBe(true)
     // The PR is context only, not a follow: the Ticket still follows only its own PR thread.
     expect(h.store.tickets.get('t1')!.follows).toEqual([{ thread: 'github:1585', own: true }])
-    const timelineReads = reads.filter(path => path === 'repos/acme/widgets/issues/1653/timeline').length
+    const timelineReads = reads.filter(path => path.split('?')[0] === 'repos/acme/widgets/issues/1653/timeline').length
     await pollGithubThreads(h)
-    expect(reads.filter(path => path === 'repos/acme/widgets/issues/1653/timeline').length).toBe(timelineReads)
+    expect(reads.filter(path => path.split('?')[0] === 'repos/acme/widgets/issues/1653/timeline').length).toBe(timelineReads)
     expect(h.store.threads.get('github:acme/gadgets#578')!.context).toEqual(['t1'])
     expect(h.store.threads.get('github:acme/gadgets#578')!.subscriptions.filter(id => id === 't1')).toHaveLength(1)
+    h.store.close()
+  })
+  it('backfills cross-referenced PR context links when the sub-issue scan marker is already set', async () => {
+    const h = host({ deployment: testDeployment({ repositories: ['acme/widgets', 'acme/gadgets'] }) })
+    h.store.tickets.save({ ...openTicket('t1'), channels: [githubChannel(1584, 'https://github.com/acme/widgets/issues/1584')],
+      follows: [{ thread: 'github:1585', own: true }] })
+    h.store.threads.save({ key: 'github:1653', ref: { source: 'github', id: '1653' }, createdAt: '2026-09-01T00:00:00Z',
+      lastAt: new Date().toISOString(), subscriptions: ['t1'], context: ['t1'], correlated: [], pending: [],
+      meta: { number: 1653, isPr: false, title: 'Issue 1653' } })
+    h.store.set(KV.github.subIssueScan('1653'), true)
+    const prReference = { event: 'cross-referenced', source: { issue: { number: 578, id: 57800, title: 'Service fix',
+      repository_url: 'https://api.github.com/repos/acme/gadgets',
+      pull_request: { url: 'https://api.github.com/repos/acme/gadgets/pulls/578' } } } }
+    const pr = { number: 578, title: 'Service fix', state: 'closed', merged: true, merged_at: '2026-09-09T00:00:00Z',
+      html_url: 'https://github.com/acme/gadgets/pull/578', user: { login: 'carol' },
+      head: { sha: 'abc', ref: 'fix', repo: { full_name: 'acme/gadgets' } } }
+    const reads: string[] = []
+    const routes: Record<string, unknown> = {
+      'repos/acme/widgets/issues/1653/timeline': [prReference],
+      'repos/acme/widgets/issues/1653/comments': [],
+      'repos/acme/gadgets/pulls/578': pr,
+      'repos/acme/gadgets/issues/578/comments': [], 'repos/acme/gadgets/pulls/578/comments': [],
+      'repos/acme/gadgets/pulls/578/reviews': [],
+    }
+    vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+      const path = args[1]!
+      reads.push(path)
+      const route = routes[path.split('?')[0]!] ?? refused(404, 'Not Found')
+      if (route instanceof Error) throw route
+      if (args.includes('--include')) return `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify(route)}`
+      return JSON.stringify(args.includes('--slurp') ? [route] : route)
+    })
+    await pollGithubThreads(h)
+    expect(reads.filter(path => path.split('?')[0] === 'repos/acme/widgets/issues/1653/timeline')).toHaveLength(1)
+    expect(h.store.get(KV.github.contextPrScan('1653'))).toBe(true)
+    const attached = h.store.threads.get('github:acme/gadgets#578')!
+    expect(attached.subscriptions).toContain('t1')
+    expect(attached.context).toEqual(['t1'])
+    expect(attached.meta.facts).toMatchObject({ state: { value: 'merged' } })
+    await pollGithubThreads(h)
+    expect(reads.filter(path => path.split('?')[0] === 'repos/acme/widgets/issues/1653/timeline')).toHaveLength(1)
+    expect(h.store.threads.get('github:acme/gadgets#578')!.context).toEqual(['t1'])
     h.store.close()
   })
   it('scans at most three Issue timelines a round and stops re-reading them once marked', async () => {

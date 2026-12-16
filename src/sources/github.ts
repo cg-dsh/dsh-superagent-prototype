@@ -688,7 +688,10 @@ async function scanIssueRelations(ctx: SourceContext, round: Round): Promise<voi
   const candidates = ctx.threads.subscribed(SOURCE)
     .filter(thread => sameRepository(threadRefRepository(ctx, thread.ref.id), ctx.repository))
     .filter(thread => !thread.ref.id.startsWith('ci:') && thread.meta.isPr === false && thread.meta.gone === undefined)
-    .filter(thread => ctx.state.get(KV.github.subIssueScan(threadRefId(ctx, thread.ref.id))) === undefined)
+    .filter(thread => {
+      const id = threadRefId(ctx, thread.ref.id)
+      return ctx.state.get(KV.github.subIssueScan(id)) === undefined || ctx.state.get(KV.github.contextPrScan(id)) === undefined
+    })
     // Newest activity first, so a freshly created Issue is scanned within a round or two instead of behind the backfill.
     .sort((a, b) => (b.lastAt ?? b.createdAt).localeCompare(a.lastAt ?? a.createdAt))
   for (const thread of candidates.slice(0, round.relationScans)) {
@@ -702,6 +705,10 @@ async function scanTimeline(ctx: SourceContext, round: Round, thread: Thread): P
   const id = threadRefId(ctx, thread.ref.id)
   const number = threadNumber(id)
   const marker = KV.github.subIssueScan(id)
+  const contextMarker = KV.github.contextPrScan(id)
+  const subDue = ctx.state.get(marker) === undefined
+  const contextDue = ctx.state.get(contextMarker) === undefined
+  if (!subDue && !contextDue) return
   const commands = ctx.commands.withSignal(round.signal)
   // Issue cross-references become the parent directly; a PR cross-reference is attached to linked Tickets as context.
   const referenced: number[] = []
@@ -726,33 +733,40 @@ async function scanTimeline(ctx: SourceContext, round: Round, thread: Thread): P
     }
   } catch (error) {
     // A gone Issue or a failed read ends the scan for this thread; only a retryable read is a fact, and the round goes on.
-    if (statusTargetGone(error)) ctx.state.set(marker, true)
-    else ctx.threads.describe(thread.key, { facts: { parentIssue: parentIssueFact(`failed: ${failureMessage(error)}`, true) } })
+    if (statusTargetGone(error)) {
+      if (subDue) ctx.state.set(marker, true)
+      if (contextDue) ctx.state.set(contextMarker, true)
+    } else ctx.threads.describe(thread.key, { facts: { parentIssue: parentIssueFact(`failed: ${failureMessage(error)}`, true) } })
     return
   }
   if (!referenced.length && !pulls.length) {
-    ctx.state.set(marker, true)
+    if (subDue) ctx.state.set(marker, true)
+    if (contextDue) ctx.state.set(contextMarker, true)
     return
   }
   // Cross-referenced PRs in other repositories become context links on every Ticket linked to this Issue Thread: its
   // channels, follows, context links and subscriptions. The PR Thread is a normal qualified PR thread, so badges show it
   // under its own repository; its state fact is read once through the pull-facts guard.
-  const linked = ctx.tickets.open().filter(ticket => (ticket.channels ?? []).some(channel => channel.thread === thread.key)
-    || (ticket.follows ?? []).some(follow => follow.thread === thread.key)
-    || thread.subscriptions.includes(ticket.id) || thread.context?.includes(ticket.id) === true)
-  if (linked.length) {
-    for (const pull of pulls) {
-      const prThreadId = githubThreadId(pull.repository, pull.number, ctx.deployment.repository)
-      const ref = { source: SOURCE, id: prThreadId }
-      for (const ticket of linked) ctx.tickets.followForContext(ticket.id, ref)
-      const prKey = `${SOURCE}:${prThreadId}`
-      const current = ctx.threads.get(prKey)
-      ctx.threads.patch(prKey, { number: pull.number, isPr: true,
-        ...(typeof current?.meta.url === 'string' ? {} : { url: githubPage(pull.repository, pull.number, true) }),
-        ...(typeof current?.meta.title === 'string' ? {} : { title: pull.title ?? `#${pull.number}` }) })
-      await readPullFactsOnce(ctx, { number: pull.number, repository: pull.repository, threadId: prThreadId })
+  if (contextDue) {
+    const linked = ctx.tickets.open().filter(ticket => (ticket.channels ?? []).some(channel => channel.thread === thread.key)
+      || (ticket.follows ?? []).some(follow => follow.thread === thread.key)
+      || thread.subscriptions.includes(ticket.id) || thread.context?.includes(ticket.id) === true)
+    if (linked.length) {
+      for (const pull of pulls) {
+        const prThreadId = githubThreadId(pull.repository, pull.number, ctx.deployment.repository)
+        const ref = { source: SOURCE, id: prThreadId }
+        for (const ticket of linked) ctx.tickets.followForContext(ticket.id, ref)
+        const prKey = `${SOURCE}:${prThreadId}`
+        const current = ctx.threads.get(prKey)
+        ctx.threads.patch(prKey, { number: pull.number, isPr: true,
+          ...(typeof current?.meta.url === 'string' ? {} : { url: githubPage(pull.repository, pull.number, true) }),
+          ...(typeof current?.meta.title === 'string' ? {} : { title: pull.title ?? `#${pull.number}` }) })
+        await readPullFactsOnce(ctx, { number: pull.number, repository: pull.repository, threadId: prThreadId })
+      }
     }
+    ctx.state.set(contextMarker, true)
   }
+  if (!subDue) return
   let own: z.infer<typeof IssueIdentity>
   try { own = await commands.api(IssueIdentity, `issues/${number}`) } catch (error) {
     if (statusTargetGone(error)) {
