@@ -303,7 +303,9 @@ div.dt-preview-head { color: var(--dsw-alias-label-secondary); }
 .dt-thread-ci-passed { background: #DCFCE7; color: #166534; }
 .dt-thread-ci-running { background: #FEF3C7; color: #92400E; }
 .dt-thread-ci-failed { background: #FEE2E2; color: #991B1B; }
-.dt-thread-repo { min-width: 0; overflow: hidden; color: var(--dsw-alias-label-caption); text-overflow: ellipsis; white-space: nowrap; }
+.dt-thread-group { display: inline-flex; flex-wrap: nowrap; align-items: flex-start; gap: 6px; min-width: 0; max-width: 100%; }
+.dt-thread-group-label { flex: none; color: var(--dsw-alias-label-caption); font-size: 11px; line-height: 20px; white-space: nowrap; }
+.dt-thread-group-badges { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px; min-width: 0; }
 .dt-thread-open { display: inline-flex; flex: none; align-items: center; color: var(--dsw-alias-brand-primary); }
 .dt-cards { gap: 8px; }
 .dt-att .dt-inline-link { font-size: 13px; font-weight: 500; }
@@ -344,10 +346,11 @@ div.dt-preview-head { color: var(--dsw-alias-label-secondary); }
 .dt-list > .dt-ticket[data-state='error']::before { background: var(--dsw-alias-state-error-primary); }
 .dt-ticket-stage { align-self: stretch; padding-top: 1px; border-right: 0.5px solid var(--dsw-alias-border-l3); }
 .dt-ticket-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.dt-ticket-body .dt-row-title .dt-open { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dt-ticket-body .dt-row-title .dt-open { overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }
 .dt-ticket-meta { flex-wrap: wrap; overflow: hidden; white-space: normal; }
 .dt-ticket-meta .dt-chip { flex: 0 1 auto; min-width: 0; max-width: 100%; }
 .dt-ticket-meta .dt-thread-badge { flex: 0 1 auto; min-width: 0; max-width: 100%; }
+.dt-ticket-meta .dt-thread-group { flex: 0 1 auto; min-width: 0; max-width: 100%; }
 .dt-ticket-meta > time { flex: none; }
 .dt-ticket-note { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--dsw-alias-label-primary); }
 .dt-ticket-note-error { color: var(--dsw-alias-state-error-primary); }

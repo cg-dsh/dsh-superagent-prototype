@@ -16,7 +16,7 @@ import { KV, type Key } from '../kv.ts'
 import { cursorAt, eachLimit, pause, POLL_CONCURRENCY, POLL_HORIZON_MS, pollThreads as pollEach } from './poll.ts'
 import { noteActivity, noteReconciliation, reconciliationDue, scheduleOf } from './github-reconcile.ts'
 import { branchCiThreadId, githubThreadId, githubThreadKey, sameRepository, threadNumber, threadRepository, threadRepositoryOf } from './github-thread.ts'
-import { failureMessage, issueStatusFact, issueTarget, statusTargetGone } from './github-status.ts'
+import { failureMessage, issueStateFacts, issueTarget, pullStateFact, statusTargetGone } from './github-status.ts'
 import type { Localized, SourceKind } from './kind.ts'
 import { z } from 'zod'
 
@@ -297,20 +297,6 @@ const deleted = (error: unknown): boolean => error instanceof CliError && error.
 /** The fact a Thread states once GitHub no longer has the Issue or PR it names, so its readers know why it is quiet. */
 const THREAD_GONE: ThreadFact = { label: { zh: 'GitHub 线程', en: 'GitHub thread' },
   value: { zh: 'Issue 或 PR 已删除或转移', en: 'Its Issue or PR is deleted or transferred' }, problem: true }
-/**
- * Facts recorded on an Issue's Thread whenever the Issue is read, so every linked Issue badge can show its state and
- * planning status even when it is only followed for context: its open/closed state, its status name as `issueStatus`
- * (`Issue: Done`), and the status category (`completed`, `started`, ...) when the payload carries it.
- */
-function issueStateFacts(issue: z.infer<typeof IssueSchema>): Record<string, ThreadFact> {
-  const facts: Record<string, ThreadFact> = { state: { label: { zh: '状态', en: 'State' }, value: issue.state } }
-  if (issue.status?.name) {
-    facts.issueStatus = issueStatusFact(`Issue: ${issue.status.name}`)
-    if (issue.status.category) facts.issueStatusCategory = { label: { zh: 'Issue 状态类别', en: 'Issue status category' },
-      value: issue.status.category }
-  }
-  return facts
-}
 /** True when a read says the Issue or PR a Thread names is no longer there: deleted (410) or missing (404, which also covers a transfer). */
 const goneRead = (error: unknown): boolean => error instanceof CliError && (error.code === 404 || error.code === 410)
 /**
@@ -392,6 +378,14 @@ async function readStream(ctx: SourceContext, round: Round, id: string, path: st
   for (const item of items) {
     // Stopping mid-stream aborts before advancing the cursor so unread items are retried.
     if (stopped(ctx, round)) throw new Error('The GitHub Source stopped during the poll')
+    // A PR the stream reads carries its state to any Thread already following it, even when the agent opened it.
+    if (id === 'issues') {
+      const read = IssueSchema.safeParse(item)
+      if (read.success && read.data.pull_request && fresh(read.data.created_at, 'pulls')) {
+        ctx.threads.describe(githubThreadKey(ctx.repository, read.data.number, primaryOf(ctx)), { facts: {
+          state: pullStateFact({ state: read.data.state }) } })
+      }
+    }
     if (sameName(item.user.login, login)) continue
     if (id === 'issues') {
       const issue = IssueSchema.safeParse(item)
@@ -400,7 +394,8 @@ async function readStream(ctx: SourceContext, round: Round, id: string, path: st
       const thread = threadIdOf(ctx, issue.data.number)
       await ctx.receive(pr ? pullTrigger(issue.data, login, thread) : issueTrigger(issue.data, login, thread))
       nameThread(ctx, issue.data.number, issue.data.title)
-      if (!pr) ctx.threads.describe(githubThreadKey(ctx.repository, issue.data.number, primaryOf(ctx)), { facts: issueStateFacts(issue.data) })
+      ctx.threads.describe(githubThreadKey(ctx.repository, issue.data.number, primaryOf(ctx)), { facts: pr
+        ? { state: pullStateFact({ state: issue.data.state }) } : issueStateFacts(issue.data) })
       continue
     }
     const number = Number(/\/(?:issues|pulls)\/(\d+)$/.exec((id === 'comments' ? item.issue_url : item.pull_request_url) ?? '')?.[1])

@@ -1262,11 +1262,58 @@ describe('github source', () => {
     const cross = host()
     cross.store.tickets.save({ ...openTicket('t7'), follows: [{ thread: 'github:7', own: true },
       { thread: 'github:acme/gadgets#50', own: false }], channels: [githubChannel(11, 'https://github.com/acme/widgets/issues/11')] })
-    const crossCalls = github(cross, {})
+    cross.store.threads.save({ key: 'github:acme/gadgets#50', ref: { source: 'github', id: 'acme/gadgets#50' }, createdAt: '',
+      subscriptions: ['t7'], correlated: [], pending: [], meta: { number: 50, isPr: false } })
+    const crossReads: string[] = []
+    const crossRoutes: Record<string, unknown> = {
+      'repos/acme/gadgets/issues/50': { state: 'closed', status: { name: 'Done', category: 'completed' } },
+    }
+    vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+      const path = args[1]!
+      crossReads.push(path)
+      const route = crossRoutes[path.split('?')[0]!] ?? refused(404, 'Not Found')
+      if (route instanceof Error) throw route
+      return JSON.stringify(args.includes('--slurp') ? [route] : route)
+    })
     await relatePull(cross, 't7', { ...openPull(7), id: 700 })
-    // A covered Issue in another repository is neither read nor linked.
-    expect(crossCalls).toEqual([])
+    // A covered Issue in another repository is read once for its facts, but never linked across repositories.
+    expect(crossReads).toContain('repos/acme/gadgets/issues/50')
+    expect(crossReads.some(path => path.includes('sub_issues'))).toBe(false)
+    expect(cross.store.threads.get('github:acme/gadgets#50')!.meta.facts).toMatchObject({
+      state: { value: 'closed' }, issueStatus: { value: 'Issue: Done' }, issueStatusCategory: { value: 'completed' } })
+    const seen = crossReads.length
+    await relatePull(cross, 't7', { ...openPull(7), id: 700 })
+    expect(crossReads.length).toBe(seen)
     cross.store.close()
+  })
+  it('reads a followed PR state once at a PR bind, and records the binding PR state', async () => {
+    const h = host()
+    h.store.tickets.save({ ...openTicket('t8'), execution: execution('fix-8'),
+      follows: [{ thread: 'github:1196', own: false }, { thread: 'github:7', own: true }],
+      channels: [githubChannel(11, 'https://github.com/acme/widgets/issues/11')] })
+    h.store.threads.save({ key: 'github:1196', ref: { source: 'github', id: '1196' }, createdAt: '2026-09-01T00:00:00Z',
+      subscriptions: ['t8'], correlated: [], pending: [], meta: { number: 1196, isPr: true, title: 'Followed PR' } })
+    h.store.threads.save({ key: 'github:7', ref: { source: 'github', id: '7' }, createdAt: '2026-09-01T00:00:00Z',
+      subscriptions: ['t8'], correlated: [], pending: [], meta: { number: 7, isPr: true, title: 'Own PR' } })
+    const reads: string[] = []
+    const routes: Record<string, unknown> = {
+      'repos/acme/widgets/pulls/1196': { state: 'closed', merged: true },
+      'repos/acme/widgets/issues/11': { state: 'open', status: { name: 'In progress', category: 'started' } },
+    }
+    vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+      const path = args[1]!
+      reads.push(path)
+      const route = routes[path.split('?')[0]!] ?? refused(404, 'Not Found')
+      if (route instanceof Error) throw route
+      return JSON.stringify(args.includes('--slurp') ? [route] : route)
+    })
+    await relatePull(h, 't8', { ...openPull(7), id: 700 })
+    expect(reads.filter(path => path === 'repos/acme/widgets/pulls/1196')).toHaveLength(1)
+    expect(h.store.threads.get('github:1196')!.meta.facts).toMatchObject({ state: { value: 'merged' } })
+    expect(h.store.threads.get('github:7')!.meta.facts).toMatchObject({ state: { value: 'open' } })
+    await relatePull(h, 't8', { ...openPull(7), id: 700 })
+    expect(reads.filter(path => path === 'repos/acme/widgets/pulls/1196')).toHaveLength(1)
+    h.store.close()
   })
   /** GitHub answering conditional reads: each path's body and ETag, and a matching If-None-Match answers 304. */
   function etagged(h: ReturnType<typeof host>, answers: Record<string, { value: unknown; etag?: string }>) {

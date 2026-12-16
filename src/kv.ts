@@ -71,6 +71,10 @@ export const KV = {
     subIssue: family<true, [thread: string, child: number]>('github-subissue:'),
     /** One marker per Issue thread whose timeline was scanned for cross-referenced Issues and pull requests. */
     subIssueScan: family<true, [thread: string]>('github-subissue-scan:'),
+    /** One marker per Issue thread whose covered Issue state/status facts were read at accept or PR bind. */
+    issueFacts: family<true, [thread: string]>('github-issue-facts:'),
+    /** One marker per PR thread whose covered PR state fact was read at accept or PR bind. */
+    pullFacts: family<true, [thread: string]>('github-pull-facts:'),
     /** When the comment sweep last ran; the primary repository keeps the `github-thread-sweep` key. */
     threadSweep: family<string, [repository: string, primary: string]>('github-thread-sweep',
       (repository, primary) => repository.trim().toLowerCase() === primary.trim().toLowerCase() ? '' : `:${repository}`) },

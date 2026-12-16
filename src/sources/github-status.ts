@@ -10,7 +10,8 @@ import { CliError, type Commands } from '../infra/commands.ts'
 import type { SourceContext } from './host.ts'
 import { moveIssuesToStatus } from './github-projects.ts'
 import { SOURCE } from './github-trigger.ts'
-import { githubThreadKey, threadRepository } from './github-thread.ts'
+import { coveredIssueThreads, coveredPullThreads, githubThreadKey, threadRepository, type CoveredIssueThread, type CoveredPullThread } from './github-thread.ts'
+import { KV } from '../kv.ts'
 import type { GithubConfig } from './github.ts'
 
 /** One status a repository offers for its Issues. */
@@ -115,6 +116,87 @@ export async function setIssuesStatus(commands: Commands, issues: readonly numbe
   return { lines, ok: !gone && !failed, gone, failed }
 }
 
+/** Facts recorded on an Issue Thread whenever the Issue is read, so every linked Issue badge can show state and status. */
+export function issueStateFacts(issue: { state?: string | null; status?: { name?: string | null; category?: string | null } | null }):
+  Record<string, ThreadFact> {
+  const facts: Record<string, ThreadFact> = {}
+  if (issue.state) facts.state = { label: { zh: '状态', en: 'State' }, value: issue.state }
+  if (issue.status?.name) {
+    facts.issueStatus = issueStatusFact(`Issue: ${issue.status.name}`)
+    if (issue.status.category) facts.issueStatusCategory = { label: { zh: 'Issue 状态类别', en: 'Issue status category' },
+      value: issue.status.category }
+  }
+  return facts
+}
+/** The state fact a PR read records on its Thread: merged, closed or open. */
+export const pullStateFact = (pr: { state?: string | null; merged?: boolean | null }): ThreadFact =>
+  ({ label: { zh: '状态', en: 'State' }, value: pr.merged ? 'merged' : pr.state ?? 'open' })
+/** One Issue read for the covered-set facts, including the fields sub-issue linking needs. */
+const IssueDetails = z.looseObject({ id: z.number().nullish(), state: z.string().nullish(),
+  status: z.looseObject({ name: z.string().nullish(), category: z.string().nullish() }).nullish(),
+  parent: z.looseObject({ number: z.number().nullish() }).nullish() })
+export type IssueDetailsView = z.infer<typeof IssueDetails>
+export interface IssueRead { value?: IssueDetailsView; error?: unknown }
+/**
+ * Reads one covered Issue's state/status at most once per Thread: a durable marker guards the attempt, and an existing
+ * `state` fact (from a sweep or accept) also skips the read. The marker is set after the attempt whatever its outcome,
+ * so a failed read is not repeated on every poll; the sweep backfill still refreshes the facts on later reads.
+ */
+export async function readIssueFactsOnce(ctx: SourceContext, issue: CoveredIssueThread): Promise<IssueRead | undefined> {
+  const marker = KV.github.issueFacts(issue.threadId)
+  if (ctx.state.get(marker) === true) return undefined
+  const key = `${SOURCE}:${issue.threadId}`
+  const facts = ctx.threads.get(key)?.meta.facts
+  if (facts && typeof facts === 'object' && Object.hasOwn(facts, 'state')) {
+    ctx.state.set(marker, true)
+    return undefined
+  }
+  try {
+    const value = await commandsFor(ctx, issue.repository).api(IssueDetails, `issues/${issue.number}`)
+    const recorded = issueStateFacts(value)
+    if (Object.keys(recorded).length) ctx.threads.describe(key, { facts: recorded })
+    ctx.state.set(marker, true)
+    return { value }
+  } catch (error) {
+    ctx.state.set(marker, true)
+    return { error }
+  }
+}
+/** Reads every Issue a Ticket covers once for its state/status facts (used at accept and PR bind). */
+export async function recordCoveredIssueFacts(ctx: SourceContext, ticket: { channels?: Ticket['channels']; follows?: Ticket['follows'] },
+  primary: string, excludeThreadId?: string): Promise<void> {
+  for (const issue of coveredIssueThreads(ctx, ticket, primary, excludeThreadId)) await readIssueFactsOnce(ctx, issue)
+}
+const PullDetails = z.looseObject({ state: z.string(), merged: z.boolean().nullish() })
+/**
+ * Reads one followed PR's state at most once per Thread: marker-guarded, skipping when a `state` fact already exists,
+ * and setting the marker after the attempt whatever its outcome. Returns the state fact value when read.
+ */
+export async function readPullFactsOnce(ctx: SourceContext, pull: CoveredPullThread): Promise<ThreadFact | undefined> {
+  const marker = KV.github.pullFacts(pull.threadId)
+  if (ctx.state.get(marker) === true) return undefined
+  const key = `${SOURCE}:${pull.threadId}`
+  const facts = ctx.threads.get(key)?.meta.facts
+  if (facts && typeof facts === 'object' && Object.hasOwn(facts, 'state')) {
+    ctx.state.set(marker, true)
+    return undefined
+  }
+  try {
+    const value = await commandsFor(ctx, pull.repository).api(PullDetails, `pulls/${pull.number}`)
+    const fact = pullStateFact(value)
+    ctx.threads.describe(key, { facts: { state: fact } })
+    ctx.state.set(marker, true)
+    return fact
+  } catch {
+    ctx.state.set(marker, true)
+    return undefined
+  }
+}
+/** Reads every PR a Ticket follows once for its state fact (used at accept and PR bind). */
+export async function recordCoveredPullFacts(ctx: SourceContext, ticket: { channels?: Ticket['channels']; follows?: Ticket['follows'] },
+  primary: string, excludeThreadId?: string): Promise<void> {
+  for (const pull of coveredPullThreads(ctx, ticket, primary, excludeThreadId)) await readPullFactsOnce(ctx, pull)
+}
 /** The Issue a Ticket was accepted from: its origin Trigger's Issue, and the repository that thread names. */
 export interface IssueTarget extends IssueRef { readonly thread: string }
 
@@ -132,11 +214,18 @@ export function issueTarget(trigger: Trigger | undefined, primary: string): Issu
  * accept; each result, a failure included, becomes a fact on the Issue's Thread. The Issue's own repository scopes every
  * request, so a Ticket accepted in another repository never falls back to the primary one.
  */
-export async function acceptedTask(ctx: SourceContext, ticket: Pick<Ticket, 'origin'>): Promise<void> {
+export async function acceptedTask(ctx: SourceContext, ticket: Pick<Ticket, 'origin'> & Partial<Pick<Ticket, 'channels' | 'follows'>>): Promise<void> {
   const config = ctx.config<GithubConfig>(SOURCE)
   if (!config) return
   const target = issueTarget(ctx.triggers.get(ticket.origin.triggerId), ctx.deployment.repository)
-  if (!target) return
+  if (!target) {
+    await recordCoveredIssueFacts(ctx, ticket, ctx.deployment.repository)
+    await recordCoveredPullFacts(ctx, ticket, ctx.deployment.repository)
+    return
+  }
+  await readIssueFactsOnce(ctx, { number: target.number, repository: target.repository, threadId: target.thread })
+  await recordCoveredIssueFacts(ctx, ticket, ctx.deployment.repository)
+  await recordCoveredPullFacts(ctx, ticket, ctx.deployment.repository)
   const commands = commandsFor(ctx, target.repository)
   const thread = githubThreadKey(target.repository, target.number, ctx.deployment.repository)
   const column = config.projectStatusInProgress.trim()

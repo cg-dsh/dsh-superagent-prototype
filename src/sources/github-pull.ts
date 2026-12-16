@@ -5,9 +5,9 @@ import type { Deployment } from '../deployment.ts'
 import { sameName } from '../infra/text.ts'
 import type { SourceContext } from './host.ts'
 import { githubPage, SOURCE, UserSchema, type PullRef } from './github-trigger.ts'
-import { githubThreadId, githubThreadKey, pullNumberFromThread, sameRepository, threadNumber, threadRepository } from './github-thread.ts'
+import { coveredIssueThreads, coveredPullThreads, githubThreadId, githubThreadKey, pullNumberFromThread, sameRepository, threadNumber, threadRepository } from './github-thread.ts'
 import { moveIssuesToStatus } from './github-projects.ts'
-import { commandsFor, failureMessage, ISSUE_STATUS_IN_REVIEW, issueStatusFact, issueTarget, planningStatus, projectStatusFact, setIssuesStatus, statusTargetGone, statusWriteFact, type IssueRef } from './github-status.ts'
+import { commandsFor, failureMessage, ISSUE_STATUS_IN_REVIEW, issueStatusFact, issueTarget, planningStatus, projectStatusFact, pullStateFact, readIssueFactsOnce, readPullFactsOnce, setIssuesStatus, statusTargetGone, statusWriteFact, type IssueRead, type IssueRef } from './github-status.ts'
 import type { GithubConfig } from './github.ts'
 import { KV } from '../kv.ts'
 import { CliError } from '../infra/commands.ts'
@@ -115,8 +115,10 @@ export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean
 }
 function bind(ctx: SourceContext, ticketId: string, pr: Pull, own: boolean): void {
   ctx.atomic(() => {
+    const key = githubThreadKey(ctx.repository, pr.number, ctx.deployment.repository)
     ctx.tickets.bindThread(ticketId, { source: SOURCE, id: githubThreadId(ctx.repository, pr.number, ctx.deployment.repository) }, own)
-    ctx.threads.patch(githubThreadKey(ctx.repository, pr.number, ctx.deployment.repository), { number: pr.number, isPr: true, url: pr.html_url, prAuthor: pr.user.login })
+    ctx.threads.patch(key, { number: pr.number, isPr: true, url: pr.html_url, prAuthor: pr.user.login })
+    ctx.threads.describe(key, { facts: { state: pullStateFact(pr) } })
   })
 }
 /**
@@ -230,6 +232,13 @@ export async function relatePull(ctx: SourceContext, ticketId: string, pr: Pull)
   const thread = `${SOURCE}:${prThread}`
   // Only the Ticket that actually follows this pull request links its Issues.
   if (!pullThreadsOf(ticket, true).includes(thread)) return
+  // The PR's own state fact is always current; read each other followed PR once for its state fact.
+  ctx.threads.describe(thread, { facts: { state: pullStateFact(pr) } })
+  for (const followed of coveredPullThreads(ctx, ticket, primary, prThread)) await readPullFactsOnce(ctx, followed)
+  // Read every covered Issue once for its state/status facts; the same reads feed the sub-issue linking below.
+  const covered = coveredIssueThreads(ctx, ticket, primary, prThread)
+  const reads = new Map<string, IssueRead | undefined>()
+  for (const issue of covered) reads.set(issue.threadId, await readIssueFactsOnce(ctx, issue))
   // The parent is the Issue the Ticket was accepted from, else its first Channel Issue; its own repository owns the links.
   const accepted = issueTarget(ctx.triggers.get(ticket.origin.triggerId), primary)
   const channels = issueRefsOf(ticket, primary)
@@ -238,45 +247,48 @@ export async function relatePull(ctx: SourceContext, ticketId: string, pr: Pull)
   const parent = parentRef.number
   const parentRepository = parentRef.repository
   if (sameRepository(parentRepository, prRepository) && parent === pr.number) return
-  // Every other covered Issue in the parent Issue's repository: followed Issue Threads plus Channel Issues, deduplicated.
-  const threads = new Map<number, string>()
-  for (const follow of ticket.follows ?? []) {
-    const id = follow.thread.startsWith(`${SOURCE}:`) ? follow.thread.slice(SOURCE.length + 1) : follow.thread
-    if (id === prThread || id.startsWith('ci:')) continue
-    const followRepository = threadRepository(id, primary)
-    if (!sameRepository(followRepository, parentRepository)) continue
-    const number = threadNumber(id)
-    if (!Number.isFinite(number) || number <= 0 || number === parent) continue
-    if (sameRepository(followRepository, prRepository) && number === pr.number) continue
-    if (!threads.has(number)) threads.set(number, id)
-  }
-  for (const issue of channels) {
+  // Every other covered Issue in the parent Issue's repository, deduplicated: followed Issue Threads plus Channel Issues.
+  const threads = new Map<number, { number: number; threadId: string }>()
+  for (const issue of covered) {
     if (!sameRepository(issue.repository, parentRepository)) continue
     if (issue.number === parent) continue
     if (sameRepository(issue.repository, prRepository) && issue.number === pr.number) continue
-    if (!threads.has(issue.number)) threads.set(issue.number, githubThreadId(parentRepository, issue.number, primary))
+    if (!threads.has(issue.number)) threads.set(issue.number, { number: issue.number, threadId: issue.threadId })
   }
-  for (const [number, childThread] of threads) {
+  for (const [number, issue] of threads) {
     const marker = subIssueMarker(ctx, parentRepository, parent, number)
     if (ctx.state.get(marker) === true) continue
-    const key = `${SOURCE}:${childThread}`
-    let child: z.infer<typeof CoveredIssue>
-    try {
-      child = await commandsFor(ctx, parentRepository).api(CoveredIssue, `issues/${number}`)
-    } catch (error) {
-      if (statusTargetGone(error)) {
-        ctx.state.set(marker, true)
+    const key = `${SOURCE}:${issue.threadId}`
+    const cached = reads.get(issue.threadId)
+    if (cached && !cached.value) {
+      ctx.state.set(marker, true)
+      if (cached.error !== undefined && statusTargetGone(cached.error)) {
         ctx.threads.describe(key, { facts: { parentIssue: parentIssueFact('Not found on GitHub') } })
       } else {
-        ctx.threads.describe(key, { facts: { parentIssue: parentIssueFact(`failed: ${failureMessage(error)}`, true) } })
+        ctx.threads.describe(key, { facts: { parentIssue: parentIssueFact(`failed: ${failureMessage(cached.error)}`, true) } })
       }
       continue
+    }
+    let child: { id?: number | null; parent?: { number?: number | null } | null } | undefined = cached?.value
+    if (!child) {
+      try {
+        child = await commandsFor(ctx, parentRepository).api(CoveredIssue, `issues/${number}`)
+      } catch (error) {
+        if (statusTargetGone(error)) {
+          ctx.state.set(marker, true)
+          ctx.threads.describe(key, { facts: { parentIssue: parentIssueFact('Not found on GitHub') } })
+        } else {
+          ctx.threads.describe(key, { facts: { parentIssue: parentIssueFact(`failed: ${failureMessage(error)}`, true) } })
+        }
+        continue
+      }
     }
     // An Issue that already has a parent is left alone: never reparent, whatever the marker says.
     if (child.parent != null) {
       ctx.state.set(marker, true)
       continue
     }
+    if (child.id == null) continue
     const outcome = await addSubIssue(ctx, parentRepository, parent, { number, id: child.id })
     if (outcome?.gone) ctx.threads.describe(key, { facts: { parentIssue: parentIssueFact('Not found on GitHub') } })
     else if (outcome?.settled) ctx.threads.describe(key, { facts: { parentIssue: parentIssueFact('Not applicable') } })

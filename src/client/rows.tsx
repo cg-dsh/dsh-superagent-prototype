@@ -88,7 +88,11 @@ const mergedFlag = (t: T, thread: BadgeThread): boolean => {
   return !!fact && !/^(false|no|0|未|否|not merged)$/i.test(textOf(t, fact).trim())
 }
 function derivePullStatus(ticket: TicketRow, thread: BadgeThread, ticketProject: { value: unknown } | undefined, t: T): StatusDerivation {
-  if (outcomeDone(ticket) || mergedFlag(t, thread) || /closed|merged/i.test(stateText(t, thread))) return { tone: 'done' }
+  const state = stateText(t, thread)
+  const knownState = /^(open|closed|merged)$/i.test(state)
+  // The PR's own state always wins: a merged PR is Done even when its Ticket still awaits review.
+  if (/closed|merged/i.test(state) || mergedFlag(t, thread)) return { tone: 'done' }
+  if (!knownState && outcomeDone(ticket)) return { tone: 'done' }
   if (ticket.stage === 'person' && ticket.action === 'review') return { tone: 'awaiting-review' }
   const project = thread.facts.projectStatus ?? ticketProject
   if (project && projectTone(textOf(t, project))?.tone === 'testing') return { tone: 'testing' }
@@ -115,10 +119,8 @@ function deriveCi(t: T, fact: { label?: unknown; value: unknown; problem?: true 
 /** One compact badge per linked GitHub thread: type, number, derived status, PR CI, non-primary repository, external link. */
 function ThreadBadge({ ticket, thread }: { ticket: TicketRow; thread: BadgeThread }) {
   const { t } = usePanel()
-  const primary = usePanelData().setup?.accounts?.repository
   const identity = threadIdentity(thread)
   if (!identity) return <ThreadChip thread={thread} />
-  const repository = thread.repository ?? identity.repository ?? primary
   const pull = isPullThread(thread)
   const ticketProject = ticketProjectFact(ticket)
   const status = pull ? derivePullStatus(ticket, thread, ticketProject, t) : deriveIssueStatus(ticket, thread, ticketProject, t)
@@ -132,7 +134,6 @@ function ThreadBadge({ ticket, thread }: { ticket: TicketRow; thread: BadgeThrea
     {label && <span className={`dt-thread-status dt-thread-status-${status.tone}`} data-tone={status.tone}
       data-status={status.tone} style={STATUS_STYLES[status.tone]}>{label}</span>}
     {ci && <span className={`dt-thread-ci dt-thread-ci-${ci.tone}`} style={CI_STYLES[ci.tone]}>{ci.text}</span>}
-    {repository && <span className="dt-thread-repo">{repository}</span>}
     {thread.url && <span className="dt-thread-open"><Icon name="external" size={11} /></span>}
   </>
   return thread.url ? <a className="dt-thread-badge dt-thread-badge-link" href={thread.url} target="_blank" rel="noopener noreferrer"
@@ -144,19 +145,34 @@ export function TicketLine({ ticket, question, onChanged, context }: {
   ticket: TicketRow; question?: boolean; onChanged?: () => Promise<void>; context?: boolean
 }) {
   const { t, call, navigate } = usePanel()
+  const primary = usePanelData().setup?.accounts?.repository
   const status = ticketMark(t, ticket)
+  const groups: { repository: string; threads: BadgeThread[] }[] = []
+  const chips: ThreadFacts[] = []
+  for (const thread of ticket.threads) {
+    const identity = threadIdentity(thread)
+    if (!identity) { chips.push(thread); continue }
+    const repository = thread.repository ?? identity.repository ?? primary ?? ''
+    let group = groups.find(item => item.repository === repository)
+    if (!group) { group = { repository, threads: [] }; groups.push(group) }
+    group.threads.push(thread)
+  }
   const after = async (request: Promise<unknown>) => { await request; await onChanged?.() }
   const note = question && ticket.note && { ...ticket.note, text: readableMarkers(t, ticket.note.text) }
   const answer = ticket.reply && ticket.stage === 'person' && ticket.action === 'answer' ? ticket.reply : undefined
   return <li className="dt-row dt-link dt-ticket" data-state={question ? status.dot : undefined}>
     <div className="dt-ticket-stage"><StageMark state={status.dot} icon={status.icon} label={status.label} title={status.hint} /></div>
     <div className="dt-ticket-body">
-      <div className="dt-row-title"><button type="button" className="dt-open" onClick={() => navigate({ page: 'execution',
+      <div className="dt-row-title"><button type="button" className="dt-open dt-open-wrap" onClick={() => navigate({ page: 'execution',
         id: ticket.id })}>{ticket.title}</button></div>
       <div className="dt-row-meta dt-ticket-meta">
-        {ticket.threads.map(thread => threadIdentity(thread)
-          ? <ThreadBadge key={thread.key} ticket={ticket} thread={thread} />
-          : <ThreadChip key={thread.key} thread={thread} />)}
+        {groups.map(group => <span key={group.repository || 'unknown'} className="dt-thread-group" data-repository={group.repository}>
+          {group.repository && <span className="dt-thread-group-label">{group.repository}</span>}
+          <span className="dt-thread-group-badges">
+            {group.threads.map(thread => <ThreadBadge key={thread.key} ticket={ticket} thread={thread} />)}
+          </span>
+        </span>)}
+        {chips.map(thread => <ThreadChip key={thread.key} thread={thread} />)}
         {context && <ContextTag />}
         {ticket.undelivered > 0 && <LabelValue label={t('ticketUndeliveredLabel')} value={ticket.undelivered} />}
         {note ? <span className={note.error ? 'dt-ticket-note dt-ticket-note-error' : 'dt-ticket-note'} title={note.text}>{note.text}</span>

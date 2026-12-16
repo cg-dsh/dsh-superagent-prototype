@@ -51,3 +51,61 @@ export function pullNumberFromThread(thread: string, source = 'github'): number 
 export function githubThreadKey(repository: string, number: number, primary: string): string {
   return `github:${githubThreadId(repository, number, primary)}`
 }
+
+/** One GitHub Issue a Ticket covers: followed Issue threads and Channel Issues, with the Thread and repository they name. */
+export interface CoveredIssueThread { number: number; repository: string; threadId: string }
+/**
+ * The Issues a Ticket covers, in follows-then-channels order: followed Issue Threads (never a PR thread, `ci:` thread or
+ * the excluded PR thread) plus its Channel Issues, deduplicated by thread id. Used by accept and PR bind to read each
+ * covered Issue once for its state/status facts, and by sub-issue linking.
+ */
+export function coveredIssueThreads(ctx: { threads: { get(key: string): { meta: Record<string, unknown> } | undefined } },
+  ticket: { channels?: readonly import('../core/index.ts').ChannelRef[]; follows?: readonly import('../core/index.ts').Follow[] },
+  primary: string, excludeThreadId?: string): CoveredIssueThread[] {
+  const found = new Map<string, CoveredIssueThread>()
+  const add = (threadId: string, number: number) => {
+    if (!threadId || threadId === excludeThreadId || !Number.isFinite(number) || number <= 0 || found.has(threadId)) return
+    found.set(threadId, { number, repository: threadRepository(threadId, primary), threadId })
+  }
+  for (const follow of ticket.follows ?? []) {
+    const id = follow.thread.startsWith('github:') ? follow.thread.slice('github:'.length) : follow.thread
+    if (id.startsWith('ci:') || ctx.threads.get(`github:${id}`)?.meta.isPr === true) continue
+    add(id, threadNumber(id))
+  }
+  for (const channel of ticket.channels ?? []) {
+    if (channel.source !== 'github' || (channel.address.url ?? '').includes('/pull/')) continue
+    const id = channel.thread.startsWith('github:') ? channel.thread.slice('github:'.length) : channel.thread
+    add(id, Number(channel.address.number))
+  }
+  return [...found.values()]
+}
+
+/** One PR a Ticket follows, with the Thread and repository it names. */
+export interface CoveredPullThread { number: number; repository: string; threadId: string }
+/**
+ * The PR Threads a Ticket follows, in follow order, excluding the PR currently binding. A thread counts as a PR when its
+ * meta says so or its URL is a pull URL; Channel PRs are included as well. Used to read each followed PR's state once.
+ */
+export function coveredPullThreads(ctx: { threads: { get(key: string): { meta: Record<string, unknown> } | undefined } },
+  ticket: { channels?: readonly import('../core/index.ts').ChannelRef[]; follows?: readonly import('../core/index.ts').Follow[] },
+  primary: string, excludeThreadId?: string): CoveredPullThread[] {
+  const found = new Map<string, CoveredPullThread>()
+  const add = (threadId: string, number: number) => {
+    if (!threadId || threadId === excludeThreadId || !Number.isFinite(number) || number <= 0 || found.has(threadId)) return
+    found.set(threadId, { number, repository: threadRepository(threadId, primary), threadId })
+  }
+  for (const follow of ticket.follows ?? []) {
+    const id = follow.thread.startsWith('github:') ? follow.thread.slice('github:'.length) : follow.thread
+    if (id.startsWith('ci:')) continue
+    const meta = ctx.threads.get(`github:${id}`)?.meta
+    const pr = meta?.isPr === true || (typeof meta?.url === 'string' && /\/pull\/\d+/.test(meta.url))
+    if (!pr) continue
+    add(id, threadNumber(id))
+  }
+  for (const channel of ticket.channels ?? []) {
+    if (channel.source !== 'github' || !(channel.address.url ?? '').includes('/pull/')) continue
+    const id = channel.thread.startsWith('github:') ? channel.thread.slice('github:'.length) : channel.thread
+    add(id, Number(channel.address.number))
+  }
+  return [...found.values()]
+}

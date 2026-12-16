@@ -36,11 +36,16 @@ interface Described { key: string; facts: Record<string, ThreadFact | null> }
 /** A SourceContext with a fake Thread store; `scope` resolves another repository the way `sourceContextOf` does. */
 function context(trigger: Trigger | undefined, config: Record<string, unknown> = {}) {
   const described: Described[] = []
+  const stateStore = new Map<string, unknown>()
   const make = (repository: string, layer: Commands): SourceContext => ({
     repository, deployment, commands: layer,
     config: () => ({ repository: 'acme/widgets', repositories: ['acme/widgets', 'acme/other'], projectStatus: 'test',
       projectStatusInProgress: 'In Progress', ...config }),
     triggers: { get: () => trigger, latest: () => undefined },
+    state: { get: (key: string) => stateStore.get(key), set: (key: string, value: unknown) => {
+      if (value === undefined) stateStore.delete(key)
+      else stateStore.set(key, value)
+    } },
     threads: { get: () => undefined, subscribed: () => [], describe: (key: string, description: { facts?: Record<string, ThreadFact | null> }) => {
       described.push({ key, facts: description.facts ?? {} })
     }, patch: () => {} },
@@ -95,6 +100,8 @@ describe('accepting a Ticket from a GitHub Issue', () => {
       .toContain('option=progress')
     expect(factsAt(described, 'github:12').projectStatus).toMatchObject({ value: 'Project: Backlog → In Progress' })
     expect(factsAt(described, 'github:12').issueStatus).toMatchObject({ value: 'Issue: In progress' })
+    expect(factsAt(described, 'github:12').state).toMatchObject({ value: 'open' })
+    expect(factsAt(described, 'github:12').issueStatusCategory).toMatchObject({ value: 'started' })
     // The statuses are a constant table: the Source reads no per-repository list.
     expect(calls.some(args => args.join(' ').includes('planning-statuses'))).toBe(false)
   })
@@ -110,7 +117,7 @@ describe('accepting a Ticket from a GitHub Issue', () => {
     expect(read?.join(' ')).toContain('owner=acme')
     expect(read?.join(' ')).toContain('repo=other')
     expect(read?.join(' ')).not.toContain('repo=widgets')
-    expect(described.map(item => item.key)).toEqual(['github:acme/other#7', 'github:acme/other#7'])
+    expect(new Set(described.map(item => item.key))).toEqual(new Set(['github:acme/other#7']))
     expect(factsAt(described, 'github:acme/other#7').issueStatus).toMatchObject({ value: 'Issue: In progress' })
   })
 

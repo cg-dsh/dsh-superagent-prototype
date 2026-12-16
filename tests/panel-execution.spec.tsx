@@ -105,6 +105,8 @@ it('wraps a card\'s thread badges to its width and keeps each long fact in the b
   const css = readFileSync(join(process.cwd(), 'src/client/client.css'), 'utf8')
   expect(css).toContain('.dt-ticket-meta { flex-wrap: wrap')
   expect(css).toContain('.dt-thread-badge { display: inline-flex; flex-wrap: nowrap')
+  expect(css).toContain('.dt-thread-group-badges { display: flex; flex-wrap: wrap')
+  expect(css).toContain('.dt-ticket-body .dt-row-title .dt-open { overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }')
   const badges = all('.dt-ticket-meta .dt-thread-badge')
   expect(badges).toHaveLength(4)
   const wide = badges[0]!
@@ -142,12 +144,20 @@ it('renders a status badge per linked GitHub thread with mapped colours, PR CI, 
   expect(issueBadge.querySelector('.dt-thread-status')?.getAttribute('data-tone')).toBe('in-progress')
   expect(issueBadge.querySelector('.dt-thread-status')?.className).toContain('dt-thread-status-in-progress')
   expect((issueBadge.querySelector('.dt-thread-status') as HTMLElement).style.backgroundColor).toBe('rgb(224, 242, 254)')
-  expect(issueBadge.querySelector('.dt-thread-repo')?.textContent).toBe('acme/widgets')
   const prBadge = badges.find(badge => badge.textContent?.includes('1585'))!
   expect(prBadge.querySelector('.dt-thread-status')?.textContent).toBe(zh['ticketStatus.awaitingReview'])
   expect(prBadge.querySelector('.dt-thread-status')?.className).toContain('dt-thread-status-awaiting-review')
   expect(prBadge.querySelector('.dt-thread-ci')?.textContent).toBe(zh['ticketCi.passed'])
-  expect(prBadge.querySelector('.dt-thread-repo')?.textContent).toBe('Catglobe/Catglobe')
+  // Badges group under one repository label each, and the repository is not repeated inside a badge.
+  const row11 = all('.dt-ticket').find(row => row.textContent?.includes('状态徽章'))!
+  expect([...row11.querySelectorAll('.dt-thread-group-label')].map(label => label.textContent)).toEqual(['acme/widgets', 'Catglobe/Catglobe'])
+  for (const badge of badges) {
+    expect(badge.querySelector('.dt-thread-repo')).toBeNull()
+    expect(badge.textContent).not.toContain('acme/widgets')
+    expect(badge.textContent).not.toContain('Catglobe/Catglobe')
+  }
+  const row12 = all('.dt-ticket').find(row => row.textContent?.includes('完成与未映射'))!
+  expect([...row12.querySelectorAll('.dt-thread-group-label')].map(label => label.textContent)).toEqual(['acme/widgets'])
   const doneBadge = badges.find(badge => badge.textContent?.includes('1602'))!
   expect(doneBadge.querySelector('.dt-thread-status')?.textContent).toBe(zh['ticketStatus.done'])
   expect(doneBadge.querySelector('.dt-thread-status')?.className).toContain('dt-thread-status-done')
@@ -156,8 +166,6 @@ it('renders a status badge per linked GitHub thread with mapped colours, PR CI, 
   expect(neutral.querySelector('.dt-thread-status')?.textContent).toBe('Backlog')
   const bare = badges.find(badge => badge.textContent?.includes('1604'))!
   expect(bare.querySelector('.dt-thread-status')).toBeNull()
-  // Every badge names its repository, the primary one included.
-  expect(bare.querySelector('.dt-thread-repo')?.textContent).toBe('acme/widgets')
 })
 
 it('labels a followed Issue Done from its read state or completed category, and a closed PR Done', async () => {
@@ -178,10 +186,30 @@ it('labels a followed Issue Done from its read state or completed category, and 
     expect(badge.querySelector('.dt-thread-status')?.textContent).toBe(zh['ticketStatus.done'])
     expect(badge.querySelector('.dt-thread-status')?.className).toContain('dt-thread-status-done')
     expect(badge.querySelector('.dt-thread-status')?.getAttribute('data-tone')).toBe('done')
-    expect(badge.querySelector('.dt-thread-repo')?.textContent).toBe('acme/widgets')
   }
   const inProgress = badges.find(item => item.textContent?.includes('1700'))!
   expect(inProgress.querySelector('.dt-thread-status')?.textContent).toBe(zh['ticketStatus.inProgress'])
+  expect([...all('.dt-thread-group-label')].map(label => label.textContent)).toEqual(['acme/widgets'])
+})
+
+it('lets a followed PR\'s own merged state win over an open Ticket review stage', async () => {
+  server.tickets.open = [ticketSummary({ id: 't16', title: 'PR 状态', threads: [
+    threadSummary({ key: 'github:Catglobe/ServerConfiguration#1196', source: 'github', title: '#1196 PR',
+      url: 'https://github.com/Catglobe/ServerConfiguration/pull/1196', isPr: true,
+      facts: { number: { value: '#1196' }, state: { label: { zh: '状态', en: 'State' }, value: 'merged' } } }),
+    threadSummary({ key: 'github:1197', source: 'github', title: '#1197 PR', url: 'https://github.com/acme/widgets/pull/1197',
+      isPr: true, facts: { number: { value: '#1197' }, state: { label: { zh: '状态', en: 'State' }, value: 'open' } } }),
+  ] }, { stage: 'person', action: 'review' })]
+  at({ page: 'execution' })
+  await mount()
+  const badges = all('.dt-ticket-meta .dt-thread-badge')
+  const merged = badges.find(badge => badge.textContent?.includes('1196'))!
+  expect(merged.querySelector('.dt-thread-status')?.textContent).toBe(zh['ticketStatus.done'])
+  expect(merged.querySelector('.dt-thread-status')?.className).toContain('dt-thread-status-done')
+  const open = badges.find(badge => badge.textContent?.includes('1197'))!
+  expect(open.querySelector('.dt-thread-status')?.textContent).toBe(zh['ticketStatus.awaitingReview'])
+  expect(open.querySelector('.dt-thread-status')?.className).toContain('dt-thread-status-awaiting-review')
+  expect([...all('.dt-thread-group-label')].map(label => label.textContent)).toEqual(['Catglobe/ServerConfiguration', 'acme/widgets'])
 })
 
 it('shows a Ticket with its stage, its Mandate details with the Trigger and Decision behind it, its Threads, and the rest behind disclosures', async () => {
