@@ -966,6 +966,17 @@ describe('github source', () => {
     expect(h.store.threads.get('github:12')!.meta).toMatchObject({ title: 'Login fails', label: '#12 Login fails' })
     h.store.close()
   })
+  it('records an Issue\'s state and status on its Thread whenever the Issue is read', async () => {
+    const h = host()
+    notify(h, [issue(12, { state: 'open', status: { name: 'In progress', category: 'started' } }),
+      issue(13, { state: 'closed', status: { name: 'Done', category: 'completed' } })])
+    await pollRound(h)
+    expect(h.store.threads.get('github:12')!.meta.facts).toMatchObject({
+      state: { value: 'open' }, issueStatus: { value: 'Issue: In progress' }, issueStatusCategory: { value: 'started' } })
+    expect(h.store.threads.get('github:13')!.meta.facts).toMatchObject({
+      state: { value: 'closed' }, issueStatus: { value: 'Issue: Done' }, issueStatusCategory: { value: 'completed' } })
+    h.store.close()
+  })
   it('takes in a comment on an earlier Issue from its notification, without the Issue body', async () => {
     const h = host()
     const url = 'https://github.com/acme/widgets/issues/12'

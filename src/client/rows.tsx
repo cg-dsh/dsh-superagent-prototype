@@ -3,12 +3,12 @@ import { useState } from 'react'
 import type { DecisionRow, ThreadFacts, ThreadRow, TicketRow } from './api.ts'
 import { Icon, Tag } from './controls.tsx'
 import { decisionMark, threadMark, ticketMark } from './marks.ts'
-import { usePanel } from './provider.tsx'
+import { usePanel, usePanelData } from './provider.tsx'
 import { actorName, localized, readableMarkers, reasonLabel, valueLabel, type T } from './text.ts'
 import { ActionLink, ConfirmButton, LabelValue, SessionButton, StageMark, When } from './widgets.tsx'
 
 type BadgeTone = 'in-progress' | 'awaiting-review' | 'more-info' | 'testing' | 'done' | 'neutral'
-type BadgeThread = Pick<ThreadFacts, 'key' | 'source' | 'title' | 'url' | 'facts' | 'isPr'>
+type BadgeThread = Pick<ThreadFacts, 'key' | 'source' | 'title' | 'url' | 'repository' | 'facts' | 'isPr'>
 interface StatusDerivation { tone: BadgeTone; raw?: string }
 const STATUS_STYLES: Record<BadgeTone, { background: string; color: string }> = {
   'in-progress': { background: '#E0F2FE', color: '#075985' },
@@ -75,8 +75,20 @@ const personQuestion = (ticket: TicketRow): boolean => !!ticket.attention
 function ticketProjectFact(ticket: TicketRow): { value: unknown } | undefined {
   return ticket.threads.find(thread => !isPullThread(thread))?.facts.projectStatus
 }
+const stateText = (t: T, thread: BadgeThread): string => {
+  const fact = thread.facts.state ?? thread.facts.issueState ?? thread.facts.pullState ?? thread.facts.prState
+  return fact ? textOf(t, fact).trim() : ''
+}
+const categoryText = (t: T, thread: BadgeThread): string => {
+  const fact = thread.facts.issueStatusCategory ?? thread.facts.statusCategory ?? thread.facts.category
+  return fact ? textOf(t, fact).trim() : ''
+}
+const mergedFlag = (t: T, thread: BadgeThread): boolean => {
+  const fact = thread.facts.merged ?? thread.facts.pullMerged ?? thread.facts.prMerged
+  return !!fact && !/^(false|no|0|未|否|not merged)$/i.test(textOf(t, fact).trim())
+}
 function derivePullStatus(ticket: TicketRow, thread: BadgeThread, ticketProject: { value: unknown } | undefined, t: T): StatusDerivation {
-  if (outcomeDone(ticket)) return { tone: 'done' }
+  if (outcomeDone(ticket) || mergedFlag(t, thread) || /closed|merged/i.test(stateText(t, thread))) return { tone: 'done' }
   if (ticket.stage === 'person' && ticket.action === 'review') return { tone: 'awaiting-review' }
   const project = thread.facts.projectStatus ?? ticketProject
   if (project && projectTone(textOf(t, project))?.tone === 'testing') return { tone: 'testing' }
@@ -84,8 +96,9 @@ function derivePullStatus(ticket: TicketRow, thread: BadgeThread, ticketProject:
   return { tone: 'in-progress' }
 }
 function deriveIssueStatus(ticket: TicketRow, thread: BadgeThread, _ticketProject: { value: unknown } | undefined, t: T): StatusDerivation {
-  if (outcomeDone(ticket)) return { tone: 'done' }
-  const issueStatus = thread.facts.issueStatus ? issueStatusTone(textOf(t, thread.facts.issueStatus)) : undefined
+  if (outcomeDone(ticket) || /closed/i.test(stateText(t, thread)) || /completed/i.test(categoryText(t, thread))) return { tone: 'done' }
+  const statusFact = thread.facts.issueStatus ?? thread.facts.status
+  const issueStatus = statusFact ? issueStatusTone(textOf(t, statusFact)) : undefined
   if (issueStatus) return issueStatus
   const projectStatus = thread.facts.projectStatus ? projectTone(textOf(t, thread.facts.projectStatus)) : undefined
   if (projectStatus) return projectStatus
@@ -102,8 +115,10 @@ function deriveCi(t: T, fact: { label?: unknown; value: unknown; problem?: true 
 /** One compact badge per linked GitHub thread: type, number, derived status, PR CI, non-primary repository, external link. */
 function ThreadBadge({ ticket, thread }: { ticket: TicketRow; thread: BadgeThread }) {
   const { t } = usePanel()
+  const primary = usePanelData().setup?.accounts?.repository
   const identity = threadIdentity(thread)
   if (!identity) return <ThreadChip thread={thread} />
+  const repository = thread.repository ?? identity.repository ?? primary
   const pull = isPullThread(thread)
   const ticketProject = ticketProjectFact(ticket)
   const status = pull ? derivePullStatus(ticket, thread, ticketProject, t) : deriveIssueStatus(ticket, thread, ticketProject, t)
@@ -117,7 +132,7 @@ function ThreadBadge({ ticket, thread }: { ticket: TicketRow; thread: BadgeThrea
     {label && <span className={`dt-thread-status dt-thread-status-${status.tone}`} data-tone={status.tone}
       data-status={status.tone} style={STATUS_STYLES[status.tone]}>{label}</span>}
     {ci && <span className={`dt-thread-ci dt-thread-ci-${ci.tone}`} style={CI_STYLES[ci.tone]}>{ci.text}</span>}
-    {identity.repository && <span className="dt-thread-repo">{identity.repository}</span>}
+    {repository && <span className="dt-thread-repo">{repository}</span>}
     {thread.url && <span className="dt-thread-open"><Icon name="external" size={11} /></span>}
   </>
   return thread.url ? <a className="dt-thread-badge dt-thread-badge-link" href={thread.url} target="_blank" rel="noopener noreferrer"

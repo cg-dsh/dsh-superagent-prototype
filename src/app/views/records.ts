@@ -154,10 +154,22 @@ export type TicketSummaryView = ReturnType<typeof ticketSummary>
 function threadUrl(store: Store, thread: Thread): string | undefined {
   return attribute(thread.meta.url) ?? store.read.firstTrigger(thread.key)?.url
 }
+/** The repository a GitHub Thread id names, bare ids resolving to the configured primary repository. */
+function threadRepositoryOf(store: Store, key: string): string | undefined {
+  if (!key.startsWith('github:')) return undefined
+  const id = key.slice('github:'.length)
+  const hash = id.lastIndexOf('#')
+  if (hash > 0) return id.slice(0, hash)
+  const config = store.settings().sources.github?.config
+  const repository = config && typeof config.repository === 'string' ? config.repository.trim() : ''
+  return repository || undefined
+}
 export function threadFacts(store: Store, thread: Thread) {
   const url = threadUrl(store, thread)
+  const repository = threadRepositoryOf(store, thread.key)
   return { key: thread.key, source: thread.ref.source, title: threadTitle(store, thread), ...url ? { url } : {},
-    ...(thread.meta.isPr === true ? { isPr: true as const } : {}), facts: (thread.meta.facts ?? {}) as ThreadFacts }
+    ...repository ? { repository } : {}, ...(thread.meta.isPr === true ? { isPr: true as const } : {}),
+    facts: (thread.meta.facts ?? {}) as ThreadFacts }
 }
 export type ThreadFactsView = ReturnType<typeof threadFacts>
 /**
@@ -211,6 +223,10 @@ export function threadSummary(view: Snapshot, thread: Thread) {
     subscriptions: thread.subscriptions.length, tickets,
     evaluating: thread.evaluating ? { id: thread.evaluating.id, strength: thread.evaluating.strength, triggers: thread.evaluating.triggerIds.length, startedAt: thread.evaluating.startedAt, deadline: thread.evaluating.deadline } : undefined,
     pending, pollError: attribute(thread.meta.pollError), url: threadUrl(store, thread),
+    ...((): { repository?: string } => {
+      const repository = threadRepositoryOf(store, thread.key)
+      return repository ? { repository } : {}
+    })(),
     ...(thread.meta.isPr === true ? { isPr: true as const } : {}), facts: (thread.meta.facts ?? {}) as ThreadFacts }
 }
 export type ThreadSummaryView = ReturnType<typeof threadSummary>

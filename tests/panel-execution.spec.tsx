@@ -142,6 +142,7 @@ it('renders a status badge per linked GitHub thread with mapped colours, PR CI, 
   expect(issueBadge.querySelector('.dt-thread-status')?.getAttribute('data-tone')).toBe('in-progress')
   expect(issueBadge.querySelector('.dt-thread-status')?.className).toContain('dt-thread-status-in-progress')
   expect((issueBadge.querySelector('.dt-thread-status') as HTMLElement).style.backgroundColor).toBe('rgb(224, 242, 254)')
+  expect(issueBadge.querySelector('.dt-thread-repo')?.textContent).toBe('acme/widgets')
   const prBadge = badges.find(badge => badge.textContent?.includes('1585'))!
   expect(prBadge.querySelector('.dt-thread-status')?.textContent).toBe(zh['ticketStatus.awaitingReview'])
   expect(prBadge.querySelector('.dt-thread-status')?.className).toContain('dt-thread-status-awaiting-review')
@@ -155,7 +156,32 @@ it('renders a status badge per linked GitHub thread with mapped colours, PR CI, 
   expect(neutral.querySelector('.dt-thread-status')?.textContent).toBe('Backlog')
   const bare = badges.find(badge => badge.textContent?.includes('1604'))!
   expect(bare.querySelector('.dt-thread-status')).toBeNull()
-  expect(bare.querySelector('.dt-thread-repo')).toBeNull()
+  // Every badge names its repository, the primary one included.
+  expect(bare.querySelector('.dt-thread-repo')?.textContent).toBe('acme/widgets')
+})
+
+it('labels a followed Issue Done from its read state or completed category, and a closed PR Done', async () => {
+  const issue = (number: number, facts: Record<string, unknown>) => threadSummary({ key: `github:${number}`, source: 'github',
+    title: `#${number} Issue`, url: `https://github.com/acme/widgets/issues/${number}`, facts: { number: { value: `#${number}` }, ...facts } })
+  server.tickets.open = [ticketSummary({ id: 't15', title: 'followed done', threads: [
+    issue(1700, { issueStatus: { label: { zh: 'Issue 状态', en: 'Issue status' }, value: 'Issue: In progress' } }),
+    issue(1602, { issueStatusCategory: { label: { zh: 'Issue 状态类别', en: 'Issue status category' }, value: 'completed' } }),
+    issue(1603, { state: { label: { zh: '状态', en: 'State' }, value: 'closed' } }),
+    threadSummary({ key: 'github:1701', source: 'github', title: '#1701 PR', url: 'https://github.com/acme/widgets/pull/1701',
+      isPr: true, facts: { number: { value: '#1701' }, state: { label: { zh: '状态', en: 'State' }, value: 'closed' } } }),
+  ] })]
+  at({ page: 'execution' })
+  await mount()
+  const badges = all('.dt-ticket-meta .dt-thread-badge')
+  for (const number of ['1602', '1603', '1701']) {
+    const badge = badges.find(item => item.textContent?.includes(number))!
+    expect(badge.querySelector('.dt-thread-status')?.textContent).toBe(zh['ticketStatus.done'])
+    expect(badge.querySelector('.dt-thread-status')?.className).toContain('dt-thread-status-done')
+    expect(badge.querySelector('.dt-thread-status')?.getAttribute('data-tone')).toBe('done')
+    expect(badge.querySelector('.dt-thread-repo')?.textContent).toBe('acme/widgets')
+  }
+  const inProgress = badges.find(item => item.textContent?.includes('1700'))!
+  expect(inProgress.querySelector('.dt-thread-status')?.textContent).toBe(zh['ticketStatus.inProgress'])
 })
 
 it('shows a Ticket with its stage, its Mandate details with the Trigger and Decision behind it, its Threads, and the rest behind disclosures', async () => {

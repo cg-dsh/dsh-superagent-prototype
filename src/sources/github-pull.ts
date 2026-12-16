@@ -108,7 +108,9 @@ export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean
   // A pull request a live Ticket follows is related to every Issue that Ticket covers, once per pair.
   const follower = ended ? undefined : ctx.tickets.open().find(ticket => pullThreadsOf(ticket, true).includes(thread))
   if (follower) await relatePull(ctx, follower.id, pr)
-  ctx.threads.describe(githubThreadKey(ctx.repository, pr.number, ctx.deployment.repository), { facts: { autoMerge: !ended && pr.auto_merge != null ? AUTO_MERGE_ON : null } })
+  ctx.threads.describe(githubThreadKey(ctx.repository, pr.number, ctx.deployment.repository), { facts: {
+    autoMerge: !ended && pr.auto_merge != null ? AUTO_MERGE_ON : null,
+    state: { label: { zh: '状态', en: 'State' }, value: pr.merged ? 'merged' : pr.state } } })
   return ended
 }
 function bind(ctx: SourceContext, ticketId: string, pr: Pull, own: boolean): void {
