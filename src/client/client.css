@@ -286,6 +286,25 @@ div.dt-preview-head { color: var(--dsw-alias-label-secondary); }
 .dt-chip-link:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
 .dt-chip-open { display: inline-flex; flex: none; align-items: center; padding: 0 5px; border-left: 0.5px solid var(--dsw-alias-border-l3); color: var(--dsw-alias-brand-primary); }
 .dt-chip-problem, .dt-chip-problem .dt-chip-label { color: var(--dsw-alias-state-error-primary); }
+.dt-thread-badge { display: inline-flex; flex-wrap: nowrap; align-items: center; gap: 4px; min-width: 0; max-width: 100%; padding: 1px 4px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 999px; overflow: hidden; font-size: 11px; line-height: 18px; color: var(--dsw-alias-label-secondary); text-decoration: none; }
+.dt-thread-badge-link { position: relative; z-index: 1; cursor: pointer; transition: border-color 120ms ease; }
+.dt-thread-badge-link:hover { border-color: var(--dsw-alias-brand-primary); }
+.dt-thread-badge-link:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
+.dt-thread-kind { display: inline-flex; flex: none; align-items: center; color: var(--dsw-alias-label-tertiary); }
+.dt-thread-number { flex: none; color: var(--dsw-alias-label-primary); font-variant-numeric: tabular-nums; }
+.dt-thread-status { display: inline-flex; flex: none; align-items: center; padding: 0 6px; border-radius: 999px; font-size: 11px; line-height: 18px; white-space: nowrap; }
+.dt-thread-status-in-progress { background: #E0F2FE; color: #075985; }
+.dt-thread-status-awaiting-review { background: #FAE8FF; color: #86198F; }
+.dt-thread-status-more-info { background: #FEF3C7; color: #92400E; }
+.dt-thread-status-testing { background: #374151; color: #FFFFFF; }
+.dt-thread-status-done { background: #DCFCE7; color: #166534; }
+.dt-thread-status-neutral { background: #F3F4F6; color: #4B5563; }
+.dt-thread-ci { display: inline-flex; flex: none; align-items: center; padding: 0 6px; border-radius: 999px; font-size: 11px; line-height: 18px; white-space: nowrap; }
+.dt-thread-ci-passed { background: #DCFCE7; color: #166534; }
+.dt-thread-ci-running { background: #FEF3C7; color: #92400E; }
+.dt-thread-ci-failed { background: #FEE2E2; color: #991B1B; }
+.dt-thread-repo { min-width: 0; overflow: hidden; color: var(--dsw-alias-label-caption); text-overflow: ellipsis; white-space: nowrap; }
+.dt-thread-open { display: inline-flex; flex: none; align-items: center; color: var(--dsw-alias-brand-primary); }
 .dt-cards { gap: 8px; }
 .dt-att .dt-inline-link { font-size: 13px; font-weight: 500; }
 .dt-list > .dt-att { margin: 2px 8px; }
@@ -328,6 +347,7 @@ div.dt-preview-head { color: var(--dsw-alias-label-secondary); }
 .dt-ticket-body .dt-row-title .dt-open { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dt-ticket-meta { flex-wrap: wrap; overflow: hidden; white-space: normal; }
 .dt-ticket-meta .dt-chip { flex: 0 1 auto; min-width: 0; max-width: 100%; }
+.dt-ticket-meta .dt-thread-badge { flex: 0 1 auto; min-width: 0; max-width: 100%; }
 .dt-ticket-meta > time { flex: none; }
 .dt-ticket-note { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--dsw-alias-label-primary); }
 .dt-ticket-note-error { color: var(--dsw-alias-state-error-primary); }

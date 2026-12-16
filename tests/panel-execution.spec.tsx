@@ -18,7 +18,9 @@ it('lists Tickets under Execution by who they wait on, with the Executor state a
   expect(document.querySelector('.dt-status-title')?.textContent).toBe(zh.statusTitle)
   expect(server.requests.some(request => request.path === 'tickets?state=open&limit=20')).toBe(true)
   expect(text()).toContain(zh.executorRunning)
-  expect(all('.dt-chip').map(chip => chip.textContent)).toContain('GitHub#7自动合并已开启')
+  const badge = all('.dt-thread-badge').find(chip => chip.textContent?.includes('7'))!
+  expect(badge.textContent).toContain('7')
+  expect(badge.getAttribute('title')).toContain('自动合并 已开启')
   await click(zh.idleLabel)
   expect(server.requests.some(request => request.path === 'tickets?state=idle&limit=20')).toBe(true)
   expect(text()).toContain('执行器结束了当前回合')
@@ -87,7 +89,7 @@ it('stops an open Ticket from its page after confirmation', async () => {
   expect(server.requests.some(request => request.path === 'tickets/t1/stop' && request.method === 'POST')).toBe(true)
 })
 
-it('wraps a card\'s chips to its width and truncates a long fact with the full text on hover', async () => {
+it('wraps a card\'s thread badges to its width and keeps each long fact in the badge tooltip', async () => {
   const long = 'Project: Triaging → In Progress with a long trailing explanation that must not spill'
   const threads = [1, 2, 3, 4].map(number => threadSummary({ key: `github:${number}`, title: `#${number} 很长的线程`,
     url: `https://github.com/acme/widgets/issues/${number}`,
@@ -97,18 +99,63 @@ it('wraps a card\'s chips to its width and truncates a long fact with the full t
   at({ page: 'execution' })
   await mount()
   const meta = document.querySelector<HTMLElement>('.dt-ticket-meta')!
-  // The row wraps instead of clipping its last chip, and each fact truncates rather than spilling. jsdom does not resolve
-  // class rules in getComputedStyle, so the stylesheet the panel ships is asserted where the class alone is not enough.
+  // The row wraps badges instead of clipping them, and the visible row carries one line per thread while the raw facts
+  // are kept on hover. jsdom does not resolve class rules in getComputedStyle, so the shipped stylesheet is asserted too.
   expect(meta.classList.contains('dt-ticket-meta')).toBe(true)
   const css = readFileSync(join(process.cwd(), 'src/client/client.css'), 'utf8')
   expect(css).toContain('.dt-ticket-meta { flex-wrap: wrap')
-  expect(css).toContain('.dt-chip-fact { min-width: 0; overflow: hidden')
-  expect(css).toContain('text-overflow: ellipsis')
-  const facts = all('.dt-ticket-meta .dt-chip-fact')
-  expect(facts).toHaveLength(8)
-  const wide = facts.find(fact => fact.textContent?.includes('Triaging'))!
-  expect(wide.className).toContain('dt-chip-fact')
-  expect(wide.getAttribute('title')).toBe(`项目状态 ${long}`)
+  expect(css).toContain('.dt-thread-badge { display: inline-flex; flex-wrap: nowrap')
+  const badges = all('.dt-ticket-meta .dt-thread-badge')
+  expect(badges).toHaveLength(4)
+  const wide = badges[0]!
+  expect(wide.textContent).not.toContain(long)
+  expect(wide.getAttribute('title')).toContain(`项目状态 ${long}`)
+})
+
+it('renders a status badge per linked GitHub thread with mapped colours, PR CI, repository and neutral fallback', async () => {
+  const issue = (number: number, facts: Record<string, unknown>) => threadSummary({ key: `github:${number}`,
+    source: 'github', title: `#${number} Issue`, url: `https://github.com/acme/widgets/issues/${number}`,
+    facts: { number: { value: `#${number}` }, ...facts } })
+  const pull = threadSummary({ key: 'github:Catglobe/Catglobe#1585', source: 'github', title: '#1585 PR',
+    url: 'https://github.com/Catglobe/Catglobe/pull/1585', isPr: true,
+    facts: { number: { value: '#1585' }, ci: { label: { zh: 'CI 通过', en: 'CI passed' }, value: { zh: '通过', en: 'passed' } } } })
+  server.tickets.open = [
+    ticketSummary({ id: 't11', title: '状态徽章', threads: [issue(1584, {
+      issueStatus: { label: { zh: 'Issue 状态', en: 'Issue status' }, value: 'Issue: In progress' },
+      projectStatus: { label: { zh: '项目状态', en: 'Project status' }, value: 'Project: Triaging → In Progress' } }), pull] },
+      { stage: 'person', action: 'review' }),
+    ticketSummary({ id: 't12', title: '完成与未映射', threads: [
+      issue(1602, { issueStatus: { label: { zh: 'Issue 状态', en: 'Issue status' }, value: 'Issue: already Done' } }),
+      issue(1603, { projectStatus: { label: { zh: '项目状态', en: 'Project status' }, value: 'Project: Backlog' } }),
+      issue(1604, {})] }),
+  ]
+  at({ page: 'execution' })
+  await mount()
+  const css = readFileSync(join(process.cwd(), 'src/client/client.css'), 'utf8')
+  for (const [tone, pair] of [['in-progress', ['#E0F2FE', '#075985']], ['awaiting-review', ['#FAE8FF', '#86198F']],
+    ['more-info', ['#FEF3C7', '#92400E']], ['testing', ['#374151', '#FFFFFF']], ['done', ['#DCFCE7', '#166534']]] as const) {
+    expect(css).toContain(`.dt-thread-status-${tone} { background: ${pair[0]}; color: ${pair[1]}; }`)
+  }
+  const badges = all('.dt-ticket-meta .dt-thread-badge')
+  const issueBadge = badges.find(badge => badge.textContent?.includes('1584'))!
+  expect(issueBadge.querySelector('.dt-thread-status')?.textContent).toBe(zh['ticketStatus.inProgress'])
+  expect(issueBadge.querySelector('.dt-thread-status')?.getAttribute('data-tone')).toBe('in-progress')
+  expect(issueBadge.querySelector('.dt-thread-status')?.className).toContain('dt-thread-status-in-progress')
+  expect((issueBadge.querySelector('.dt-thread-status') as HTMLElement).style.backgroundColor).toBe('rgb(224, 242, 254)')
+  const prBadge = badges.find(badge => badge.textContent?.includes('1585'))!
+  expect(prBadge.querySelector('.dt-thread-status')?.textContent).toBe(zh['ticketStatus.awaitingReview'])
+  expect(prBadge.querySelector('.dt-thread-status')?.className).toContain('dt-thread-status-awaiting-review')
+  expect(prBadge.querySelector('.dt-thread-ci')?.textContent).toBe(zh['ticketCi.passed'])
+  expect(prBadge.querySelector('.dt-thread-repo')?.textContent).toBe('Catglobe/Catglobe')
+  const doneBadge = badges.find(badge => badge.textContent?.includes('1602'))!
+  expect(doneBadge.querySelector('.dt-thread-status')?.textContent).toBe(zh['ticketStatus.done'])
+  expect(doneBadge.querySelector('.dt-thread-status')?.className).toContain('dt-thread-status-done')
+  const neutral = badges.find(badge => badge.textContent?.includes('1603'))!
+  expect(neutral.querySelector('.dt-thread-status')?.className).toContain('dt-thread-status-neutral')
+  expect(neutral.querySelector('.dt-thread-status')?.textContent).toBe('Backlog')
+  const bare = badges.find(badge => badge.textContent?.includes('1604'))!
+  expect(bare.querySelector('.dt-thread-status')).toBeNull()
+  expect(bare.querySelector('.dt-thread-repo')).toBeNull()
 })
 
 it('shows a Ticket with its stage, its Mandate details with the Trigger and Decision behind it, its Threads, and the rest behind disclosures', async () => {

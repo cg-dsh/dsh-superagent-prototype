@@ -156,7 +156,8 @@ function threadUrl(store: Store, thread: Thread): string | undefined {
 }
 export function threadFacts(store: Store, thread: Thread) {
   const url = threadUrl(store, thread)
-  return { key: thread.key, source: thread.ref.source, title: threadTitle(store, thread), ...url ? { url } : {}, facts: (thread.meta.facts ?? {}) as ThreadFacts }
+  return { key: thread.key, source: thread.ref.source, title: threadTitle(store, thread), ...url ? { url } : {},
+    ...(thread.meta.isPr === true ? { isPr: true as const } : {}), facts: (thread.meta.facts ?? {}) as ThreadFacts }
 }
 export type ThreadFactsView = ReturnType<typeof threadFacts>
 /**
@@ -210,7 +211,7 @@ export function threadSummary(view: Snapshot, thread: Thread) {
     subscriptions: thread.subscriptions.length, tickets,
     evaluating: thread.evaluating ? { id: thread.evaluating.id, strength: thread.evaluating.strength, triggers: thread.evaluating.triggerIds.length, startedAt: thread.evaluating.startedAt, deadline: thread.evaluating.deadline } : undefined,
     pending, pollError: attribute(thread.meta.pollError), url: threadUrl(store, thread),
-    facts: (thread.meta.facts ?? {}) as ThreadFacts }
+    ...(thread.meta.isPr === true ? { isPr: true as const } : {}), facts: (thread.meta.facts ?? {}) as ThreadFacts }
 }
 export type ThreadSummaryView = ReturnType<typeof threadSummary>
 /** Resolves a channel link, preferring the specific trigger URL when the source link references a trigger. */

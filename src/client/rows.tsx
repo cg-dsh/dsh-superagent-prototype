@@ -4,8 +4,126 @@ import type { DecisionRow, ThreadFacts, ThreadRow, TicketRow } from './api.ts'
 import { Icon, Tag } from './controls.tsx'
 import { decisionMark, threadMark, ticketMark } from './marks.ts'
 import { usePanel } from './provider.tsx'
-import { actorName, localized, readableMarkers, reasonLabel, valueLabel } from './text.ts'
+import { actorName, localized, readableMarkers, reasonLabel, valueLabel, type T } from './text.ts'
 import { ActionLink, ConfirmButton, LabelValue, SessionButton, StageMark, When } from './widgets.tsx'
+
+type BadgeTone = 'in-progress' | 'awaiting-review' | 'more-info' | 'testing' | 'done' | 'neutral'
+type BadgeThread = Pick<ThreadFacts, 'key' | 'source' | 'title' | 'url' | 'facts' | 'isPr'>
+interface StatusDerivation { tone: BadgeTone; raw?: string }
+const STATUS_STYLES: Record<BadgeTone, { background: string; color: string }> = {
+  'in-progress': { background: '#E0F2FE', color: '#075985' },
+  'awaiting-review': { background: '#FAE8FF', color: '#86198F' },
+  'more-info': { background: '#FEF3C7', color: '#92400E' },
+  testing: { background: '#374151', color: '#FFFFFF' },
+  done: { background: '#DCFCE7', color: '#166534' },
+  neutral: { background: '#F3F4F6', color: '#4B5563' },
+}
+const CI_STYLES = {
+  passed: { background: '#DCFCE7', color: '#166534' },
+  running: { background: '#FEF3C7', color: '#92400E' },
+  failed: { background: '#FEE2E2', color: '#991B1B' },
+} as const
+const statusLabel = (t: T, status: StatusDerivation): string | undefined => {
+  switch (status.tone) {
+    case 'in-progress': return t('ticketStatus.inProgress')
+    case 'awaiting-review': return t('ticketStatus.awaitingReview')
+    case 'more-info': return t('ticketStatus.moreInfo')
+    case 'testing': return t('ticketStatus.testing')
+    case 'done': return t('ticketStatus.done')
+    case 'neutral': return status.raw
+  }
+}
+function threadIdentity(thread: Pick<BadgeThread, 'key'>): { number: string; repository?: string } | undefined {
+  if (!thread.key.startsWith('github:')) return undefined
+  const id = thread.key.slice('github:'.length)
+  if (id.startsWith('ci:')) return undefined
+  const hash = id.lastIndexOf('#')
+  const number = hash >= 0 ? id.slice(hash + 1) : id
+  if (!/^\d+$/.test(number)) return undefined
+  return { number, ...(hash > 0 ? { repository: id.slice(0, hash) } : {}) }
+}
+const isPullThread = (thread: BadgeThread): boolean => thread.isPr === true || /\/pull\/\d+/.test(thread.url ?? '')
+  || (thread.facts.ci !== undefined && !/\/issues\/\d+/.test(thread.url ?? ''))
+const textOf = (t: T, fact: { value: unknown }): string => localized(t, fact.value as never)
+function projectTone(value: string): StatusDerivation | undefined {
+  const text = value.trim()
+  if (!text || /^(failed:|Not found on GitHub|Not on a project)/i.test(text)) return undefined
+  if (/^Merged$/i.test(text)) return { tone: 'done' }
+  const arrow = text.includes('→') ? text.split('→').at(-1)! : text.includes('->') ? text.split('->').at(-1)! : text.replace(/^Project:\s*/i, '')
+  const target = arrow.replace(/^already\s+/i, '').trim()
+  if (!target) return undefined
+  if (/in[\s_-]*progress/i.test(target)) return { tone: 'in-progress' }
+  if (/test/i.test(target)) return { tone: 'testing' }
+  if (/review/i.test(target)) return { tone: 'awaiting-review' }
+  if (/done|complete|closed|released|finish|merged/i.test(target)) return { tone: 'done' }
+  return { tone: 'neutral', raw: target }
+}
+function issueStatusTone(value: string): StatusDerivation | undefined {
+  const text = value.trim()
+  if (!text || /^(failed:|Not found on GitHub)/i.test(text)) return undefined
+  const segment = text.split(';')[0]!.replace(/^Issue:\s*/i, '').replace(/^already\s+/i, '').trim()
+  if (!segment) return undefined
+  if (/in[\s_-]*progress/i.test(segment)) return { tone: 'in-progress' }
+  if (/in[\s_-]*review|review/i.test(segment)) return { tone: 'awaiting-review' }
+  if (/test/i.test(segment)) return { tone: 'testing' }
+  if (/done|complete|closed|released|finish|merged/i.test(segment)) return { tone: 'done' }
+  return { tone: 'neutral', raw: segment }
+}
+const outcomeDone = (ticket: TicketRow): boolean => ticket.ended?.outcome === 'merged' || ticket.ended?.outcome === 'closed'
+const personQuestion = (ticket: TicketRow): boolean => !!ticket.attention
+  || (ticket.stage === 'person' && (ticket.action === 'blocked' || ticket.action === 'answer'))
+function ticketProjectFact(ticket: TicketRow): { value: unknown } | undefined {
+  return ticket.threads.find(thread => !isPullThread(thread))?.facts.projectStatus
+}
+function derivePullStatus(ticket: TicketRow, thread: BadgeThread, ticketProject: { value: unknown } | undefined, t: T): StatusDerivation {
+  if (outcomeDone(ticket)) return { tone: 'done' }
+  if (ticket.stage === 'person' && ticket.action === 'review') return { tone: 'awaiting-review' }
+  const project = thread.facts.projectStatus ?? ticketProject
+  if (project && projectTone(textOf(t, project))?.tone === 'testing') return { tone: 'testing' }
+  if (personQuestion(ticket)) return { tone: 'more-info' }
+  return { tone: 'in-progress' }
+}
+function deriveIssueStatus(ticket: TicketRow, thread: BadgeThread, _ticketProject: { value: unknown } | undefined, t: T): StatusDerivation {
+  if (outcomeDone(ticket)) return { tone: 'done' }
+  const issueStatus = thread.facts.issueStatus ? issueStatusTone(textOf(t, thread.facts.issueStatus)) : undefined
+  if (issueStatus) return issueStatus
+  const projectStatus = thread.facts.projectStatus ? projectTone(textOf(t, thread.facts.projectStatus)) : undefined
+  if (projectStatus) return projectStatus
+  return { tone: 'neutral' }
+}
+function deriveCi(t: T, fact: { label?: unknown; value: unknown; problem?: true } | undefined): { tone: keyof typeof CI_STYLES; text: string } | undefined {
+  if (!fact) return undefined
+  const rawLabel = fact.label === undefined ? '' : typeof fact.label === 'string' ? fact.label : `${localized(t, fact.label as never)} ${(fact.label as { zh?: string }).zh ?? ''} ${(fact.label as { en?: string }).en ?? ''}`
+  const count = textOf(t, fact)
+  if (fact.problem || /failed|失败/i.test(rawLabel)) return { tone: 'failed', text: t('ticketCi.failed', { count }) }
+  if (/running|进行中/i.test(rawLabel)) return { tone: 'running', text: t('ticketCi.running', { count }) }
+  return { tone: 'passed', text: t('ticketCi.passed') }
+}
+/** One compact badge per linked GitHub thread: type, number, derived status, PR CI, non-primary repository, external link. */
+function ThreadBadge({ ticket, thread }: { ticket: TicketRow; thread: BadgeThread }) {
+  const { t } = usePanel()
+  const identity = threadIdentity(thread)
+  if (!identity) return <ThreadChip thread={thread} />
+  const pull = isPullThread(thread)
+  const ticketProject = ticketProjectFact(ticket)
+  const status = pull ? derivePullStatus(ticket, thread, ticketProject, t) : deriveIssueStatus(ticket, thread, ticketProject, t)
+  const label = statusLabel(t, status)
+  const ci = pull ? deriveCi(t, thread.facts.ci) : undefined
+  const facts = Object.entries(thread.facts).map(([, fact]) => `${fact.label ? `${localized(t, fact.label)} ` : ''}${localized(t, fact.value)}`)
+  const title = [thread.title, ...facts].filter(Boolean).join('\n')
+  const cells = <>
+    <span className="dt-thread-kind"><Icon name={pull ? 'pull' : 'issue'} size={12} /></span>
+    <span className="dt-thread-number">{identity.number}</span>
+    {label && <span className={`dt-thread-status dt-thread-status-${status.tone}`} data-tone={status.tone}
+      data-status={status.tone} style={STATUS_STYLES[status.tone]}>{label}</span>}
+    {ci && <span className={`dt-thread-ci dt-thread-ci-${ci.tone}`} style={CI_STYLES[ci.tone]}>{ci.text}</span>}
+    {identity.repository && <span className="dt-thread-repo">{identity.repository}</span>}
+    {thread.url && <span className="dt-thread-open"><Icon name="external" size={11} /></span>}
+  </>
+  return thread.url ? <a className="dt-thread-badge dt-thread-badge-link" href={thread.url} target="_blank" rel="noopener noreferrer"
+    title={title} data-kind={pull ? 'pr' : 'issue'} data-status={status.tone}>{cells}</a>
+    : <span className="dt-thread-badge" title={title} data-kind={pull ? 'pr' : 'issue'} data-status={status.tone}>{cells}</span>
+}
 
 export function TicketLine({ ticket, question, onChanged, context }: {
   ticket: TicketRow; question?: boolean; onChanged?: () => Promise<void>; context?: boolean
@@ -21,7 +139,9 @@ export function TicketLine({ ticket, question, onChanged, context }: {
       <div className="dt-row-title"><button type="button" className="dt-open" onClick={() => navigate({ page: 'execution',
         id: ticket.id })}>{ticket.title}</button></div>
       <div className="dt-row-meta dt-ticket-meta">
-        {ticket.threads.map(thread => <ThreadChip key={thread.key} thread={thread} />)}
+        {ticket.threads.map(thread => threadIdentity(thread)
+          ? <ThreadBadge key={thread.key} ticket={ticket} thread={thread} />
+          : <ThreadChip key={thread.key} thread={thread} />)}
         {context && <ContextTag />}
         {ticket.undelivered > 0 && <LabelValue label={t('ticketUndeliveredLabel')} value={ticket.undelivered} />}
         {note ? <span className={note.error ? 'dt-ticket-note dt-ticket-note-error' : 'dt-ticket-note'} title={note.text}>{note.text}</span>

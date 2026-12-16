@@ -20,8 +20,23 @@ The tabs follow the workflow: **Overview**, **Source**, **Trigger**, **Eval**, *
 | Source | Source state, setup problems and non-zero counts. Filtered Triggers and dropped messages cover the same 24-hour window as Overview |
 | Trigger | Threads filtered by Subscribed, Evaluating, New Triggers in 24 h, or All Threads. Each Thread shows its Triggers newest first, Decisions and Subscriptions |
 | Eval | Decisions with their reason and matched rules |
-| Execution | Executor state, Pause processing, and Tickets filtered by Open, Pending, Working, Waiting for a Trigger or Ended. Ticket details show actions, authorization, waiting Inputs, Subscriptions and Assignments. A card's chip row wraps to the card width and each chip truncates with an ellipsis, its full text on hover; long facts are shortened server-side (`Project: Triaging → In progress`, `Issue: In progress`) instead of expecting a wide chip to fit. The header shows the executor slots in use as Executing against the limit. A Ticket card holding a worker slot reads **Working** and sits under Working, never under Pending (the person stages: Awaiting review, Awaiting answer, Blocked, Failed); a Ticket queued for a slot reads **Queued**, with a hover hint that it waits for a free executor slot, and also sits under Working. Pending holds only Tickets waiting on a person, and a released slot returns its card to that waiting label on the next read |
+| Execution | Executor state, Pause processing, and Tickets filtered by Open, Pending, Working, Waiting for a Trigger or Ended. Ticket details show actions, authorization, waiting Inputs, Subscriptions and Assignments. A card's metadata row shows one compact badge per linked GitHub Issue or PR: a type icon, the number, a derived status label, for a PR its CI chip, the repository when it is not the deployment's primary, and the external-link icon. Badges wrap to the card width and stay one line each; hovering a badge keeps all its raw facts (project column, Issue status, applied CI, parent issue, auto-merge and other internal notes) in the tooltip, so internal notes are never separate visible chips. The header shows the executor slots in use as Executing against the limit. A Ticket card holding a worker slot reads **Working** and sits under Working, never under Pending (the person stages: Awaiting review, Awaiting answer, Blocked, Failed); a Ticket queued for a slot reads **Queued**, with a hover hint that it waits for a free executor slot, and also sits under Working. Pending holds only Tickets waiting on a person, and a released slot returns its card to that waiting label on the next read |
 | Settings | Sources, Eval, Execution, Prompts and Deployment. Each group includes its save history |
+
+### Ticket card badges
+
+The metadata row of a Ticket card has one badge per linked GitHub Issue or PR. Each badge shows the type icon, the number, and a derived status label in one of five colours (or the neutral fallback when the state maps to none of them):
+
+| Label | Background / text | Derivation |
+| --- | --- | --- |
+| In progress (进行中) | `#E0F2FE` / `#075985` | PR default; Issue status or project column `In progress` |
+| Awaiting review (待评审) | `#FAE8FF` / `#86198F` | PR while the Ticket waits for review; Issue status `In review` |
+| More info needed (需要更多信息) | `#FEF3C7` / `#92400E` | a PR's Ticket waiting on a person's question, blocked or answer |
+| Testing (测试中) | `#374151` / `#FFFFFF` | a PR or Issue whose project column is the test column |
+| Done (完成) | `#DCFCE7` / `#166534` | merged/closed PR or Ticket; Issue status or project column Done/completed/closed |
+| neutral (muted) | `#F3F4F6` / `#4B5563` | any other state, or no information (the badge then shows only the number) |
+
+A PR's CI chip is independent of the status label: `CI passed` (green `#DCFCE7` / `#166534`), `CI running N` (amber `#FEF3C7` / `#92400E`) and `CI failed N` (an added red pair `#FEE2E2` / `#991B1B`). The repository `owner/name` appears only for a qualified (non-primary) thread. Hovering any badge shows the raw facts it derives from; `Parent issue` and similar internal facts stay in that tooltip (or on the Thread page), never as visible badge text.
 
 ### Reading individual records
 
