@@ -303,6 +303,16 @@ div.dt-preview-head { color: var(--dsw-alias-label-secondary); }
 .dt-thread-ci-passed { background: #DCFCE7; color: #166534; }
 .dt-thread-ci-running { background: #FEF3C7; color: #92400E; }
 .dt-thread-ci-failed { background: #FEE2E2; color: #991B1B; }
+/* DSH sets body[data-ds-dark-theme] when its theme resolves to dark; these override the light inline and class colours. */
+body[data-ds-dark-theme] .dt-thread-status-in-progress { background: #1C3045 !important; color: #91C6FF !important; }
+body[data-ds-dark-theme] .dt-thread-status-awaiting-review { background: #3B2D19 !important; color: #F4BE65 !important; }
+body[data-ds-dark-theme] .dt-thread-status-more-info { background: #41232B !important; color: #FFA3B3 !important; }
+body[data-ds-dark-theme] .dt-thread-status-testing { background: #302440 !important; color: #D6ADFF !important; }
+body[data-ds-dark-theme] .dt-thread-status-done { background: #1D3427 !important; color: #90D5AB !important; }
+body[data-ds-dark-theme] .dt-thread-status-neutral { background: #2B2F36 !important; color: #B8C0CC !important; }
+body[data-ds-dark-theme] .dt-thread-ci-passed { background: #1D3427 !important; color: #90D5AB !important; }
+body[data-ds-dark-theme] .dt-thread-ci-running { background: #3B2D19 !important; color: #F4BE65 !important; }
+body[data-ds-dark-theme] .dt-thread-ci-failed { background: #3B1D1D !important; color: #FF9B9B !important; }
 .dt-thread-group { display: inline-flex; flex-wrap: nowrap; align-items: flex-start; gap: 6px; min-width: 0; max-width: 100%; }
 .dt-thread-group-label { flex: none; color: var(--dsw-alias-label-caption); font-size: 11px; line-height: 20px; white-space: nowrap; }
 .dt-thread-group-badges { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px; min-width: 0; }

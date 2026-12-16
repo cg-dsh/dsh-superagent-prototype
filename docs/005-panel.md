@@ -27,16 +27,16 @@ The tabs follow the workflow: **Overview**, **Source**, **Trigger**, **Eval**, *
 
 The metadata row of a Ticket card has one badge per linked GitHub Issue or PR. Each badge shows the type icon, the number, and a derived status label in one of five colours (or the neutral fallback when the state maps to none of them):
 
-| Label | Background / text | Derivation |
-| --- | --- | --- |
-| In progress (进行中) | `#E0F2FE` / `#075985` | PR default; Issue status name or project column `In progress` |
-| Awaiting review (待评审) | `#FAE8FF` / `#86198F` | PR while the Ticket waits for review; Issue status name `In review` |
-| More info needed (需要更多信息) | `#FEF3C7` / `#92400E` | a PR's Ticket waiting on a person's question, blocked or answer |
-| Testing (测试中) | `#374151` / `#FFFFFF` | a PR or Issue whose project column is the test column |
-| Done (完成) | `#DCFCE7` / `#166534` | PR's own `state` merged/closed (wins over the Ticket stage); otherwise ended Ticket without a PR state; closed Issue or status category `completed`; Issue status name or project column Done/completed/closed |
-| neutral (muted) | `#F3F4F6` / `#4B5563` | any other state, or no information (the badge then shows only the number) |
+| Label | Light background / text | Dark background / text | Derivation |
+| --- | --- | --- | --- |
+| In progress (进行中) | `#E0F2FE` / `#075985` | `#1C3045` / `#91C6FF` | PR default; Issue status name or project column `In progress` |
+| Awaiting review (待评审) | `#FAE8FF` / `#86198F` | `#3B2D19` / `#F4BE65` | PR while the Ticket waits for review; Issue status name `In review` |
+| More info needed (需要更多信息) | `#FEF3C7` / `#92400E` | `#41232B` / `#FFA3B3` | a PR's Ticket waiting on a person's question, blocked or answer |
+| Testing (测试中) | `#374151` / `#FFFFFF` | `#302440` / `#D6ADFF` | a PR or Issue whose project column is the test column |
+| Done (完成) | `#DCFCE7` / `#166534` | `#1D3427` / `#90D5AB` | PR's own `state` merged/closed (wins over the Ticket stage); otherwise ended Ticket without a PR state; closed Issue or status category `completed`; Issue status name or project column Done/completed/closed |
+| neutral (muted) | `#F3F4F6` / `#4B5563` | `#2B2F36` / `#B8C0CC` | any other state, or no information (the badge then shows only the number) |
 
-A PR's CI chip is independent of the status label: `CI passed` (green `#DCFCE7` / `#166534`), `CI running N` (amber `#FEF3C7` / `#92400E`) and `CI failed N` (an added red pair `#FEE2E2` / `#991B1B`). Each repository appears once as a group label with its badges; no badge repeats the repository text. Hovering any badge shows the raw facts it derives from; `Parent issue` and similar internal facts stay in that tooltip (or on the Thread page), never as visible badge text.
+A PR's CI chip is independent of the status label: `CI passed` (light green `#DCFCE7` / `#166534`, dark `#1D3427` / `#90D5AB`), `CI running N` (light amber `#FEF3C7` / `#92400E`, dark `#3B2D19` / `#F4BE65`) and `CI failed N` (light red `#FEE2E2` / `#991B1B`, dark `#3B1D1D` / `#FF9B9B`). Dark variants apply under the DSH theme attribute `body[data-ds-dark-theme]` (the theme presenter sets it when the UI resolves to dark), overriding the light inline/class colours with `!important`; light values are unchanged. Each repository appears once as a group label with its badges; no badge repeats the repository text. Hovering any badge shows the raw facts it derives from; `Parent issue` and similar internal facts stay in that tooltip (or on the Thread page), never as visible badge text.
 
 Every GitHub Issue read by the Source records on its Thread `state` (`open`/`closed`), and when the payload carries a planning status, `issueStatus` (`Issue: Done`) and `issueStatusCategory` (`completed`, `started`, ...). That happens on thread metadata reads during the sweep, notification intake, the Issue-state poll and Issue stream reads. A followed PR read records its `state` (`open`/`closed`/`merged`) on thread sweeps, notification intake, the PR stream and observe; a PR's own `state` is authoritative for its badge, so a merged PR shows Done even when the Ticket awaits review.
 

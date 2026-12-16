@@ -107,6 +107,15 @@ it('wraps a card\'s thread badges to its width and keeps each long fact in the b
   expect(css).toContain('.dt-thread-badge { display: inline-flex; flex-wrap: nowrap')
   expect(css).toContain('.dt-thread-group-badges { display: flex; flex-wrap: wrap')
   expect(css).toContain('.dt-ticket-body .dt-row-title .dt-open { overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }')
+  // Dark-mode variants under the DSH theme attribute, for every status, neutral and CI chip.
+  for (const [tone, pair] of [['in-progress', ['#1C3045', '#91C6FF']], ['awaiting-review', ['#3B2D19', '#F4BE65']],
+    ['more-info', ['#41232B', '#FFA3B3']], ['testing', ['#302440', '#D6ADFF']], ['done', ['#1D3427', '#90D5AB']],
+    ['neutral', ['#2B2F36', '#B8C0CC']]] as const) {
+    expect(css).toContain(`body[data-ds-dark-theme] .dt-thread-status-${tone} { background: ${pair[0]} !important; color: ${pair[1]} !important; }`)
+  }
+  for (const [tone, pair] of [['passed', ['#1D3427', '#90D5AB']], ['running', ['#3B2D19', '#F4BE65']], ['failed', ['#3B1D1D', '#FF9B9B']]] as const) {
+    expect(css).toContain(`body[data-ds-dark-theme] .dt-thread-ci-${tone} { background: ${pair[0]} !important; color: ${pair[1]} !important; }`)
+  }
   const badges = all('.dt-ticket-meta .dt-thread-badge')
   expect(badges).toHaveLength(4)
   const wide = badges[0]!
