@@ -6,7 +6,7 @@ import { GithubAccountsSchema } from '../deployment.ts'
 import { CliError, validItems, type Tally } from '../infra/commands.ts'
 import { CheckRunPageSchema, ciCounts, ciFact, ciFailures, ciSnapshot, ciSummary, checkRunPages, commitStatusPages,
   githubThreadContext, pullChecks, type CheckRunPage, type CiSnapshot } from './github-read.ts'
-import { approvedReview, branchCiTrigger, ciTrigger, commentTrigger, CommentSchema, githubAddress, issueTrigger, IssueSchema, pullTrigger, SOURCE }
+import { approvedReview, branchCiTrigger, ciTrigger, commentTrigger, CommentSchema, githubAddress, githubPage, issueTrigger, IssueSchema, pullTrigger, SOURCE }
   from './github-trigger.ts'
 import { githubLink, sendGithub } from './github-channel.ts'
 import type { GithubComment, PullRef } from './github-trigger.ts'
@@ -16,7 +16,7 @@ import { KV, type Key } from '../kv.ts'
 import { cursorAt, eachLimit, pause, POLL_CONCURRENCY, POLL_HORIZON_MS, pollThreads as pollEach } from './poll.ts'
 import { noteActivity, noteReconciliation, reconciliationDue, scheduleOf } from './github-reconcile.ts'
 import { branchCiThreadId, githubThreadId, githubThreadKey, sameRepository, threadNumber, threadRepository, threadRepositoryOf } from './github-thread.ts'
-import { failureMessage, issueStateFacts, issueTarget, pullStateFact, statusTargetGone } from './github-status.ts'
+import { failureMessage, issueStateFacts, issueTarget, pullStateFact, readPullFactsOnce, statusTargetGone } from './github-status.ts'
 import type { Localized, SourceKind } from './kind.ts'
 import { z } from 'zod'
 
@@ -202,7 +202,7 @@ const IssueIdentity = z.looseObject({ id: z.number(), state: z.string().nullish(
   parent: z.looseObject({ number: z.number().nullish() }).nullish() })
 const TimelineEntry = z.looseObject({
   source: z.looseObject({ issue: z.looseObject({ number: z.number().nullish(), id: z.number().nullish(),
-    repository_url: z.string().nullish(), pull_request: z.unknown().nullish() }).nullish() }).nullish(),
+    title: z.string().nullish(), repository_url: z.string().nullish(), pull_request: z.unknown().nullish() }).nullish() }).nullish(),
 })
 const newRound = (signal?: AbortSignal): Round => ({ started: new Date().toISOString(), signal, pulls: new Map(), checks: new Map(),
   read: new Set(), observed: new Map(), retry: new Set(), failures: [], dropped: [], abandoned: [],
@@ -703,19 +703,24 @@ async function scanTimeline(ctx: SourceContext, round: Round, thread: Thread): P
   const number = threadNumber(id)
   const marker = KV.github.subIssueScan(id)
   const commands = ctx.commands.withSignal(round.signal)
-  // Issue cross-references become the parent directly; a pull request falls back to the Issue of its Ticket, when one exists.
+  // Issue cross-references become the parent directly; a PR cross-reference is attached to linked Tickets as context.
   const referenced: number[] = []
-  const pulls: number[] = []
+  const pulls: { number: number; repository: string; title?: string }[] = []
   try {
     for (let page = 1; page <= TIMELINE_PAGES; page += 1) {
       const entries = await commands.api(z.array(TimelineEntry), `issues/${number}/timeline?per_page=${TIMELINE_PAGE_SIZE}&page=${page}`)
       for (const entry of entries) {
         const issue = entry.source?.issue
         if (!issue || issue.number == null || !Number.isFinite(issue.number) || issue.number === number) continue
-        const sourceRepository = /\/repos\/([^/]+\/[^/]+)$/.exec(issue.repository_url ?? '')?.[1]
-        if (sourceRepository && !sameRepository(sourceRepository, ctx.repository)) continue
-        const list = issue.pull_request != null ? pulls : referenced
-        if (!list.includes(issue.number)) list.push(issue.number)
+        const sourceRepository = /\/repos\/([^/]+\/[^/]+)$/.exec(issue.repository_url ?? '')?.[1] ?? ctx.repository
+        if (issue.pull_request != null) {
+          if (!pulls.some(item => item.number === issue.number && sameRepository(item.repository, sourceRepository))) {
+            pulls.push({ number: issue.number, repository: sourceRepository, ...(issue.title ? { title: issue.title } : {}) })
+          }
+          continue
+        }
+        if (!sameRepository(sourceRepository, ctx.repository)) continue
+        if (!referenced.includes(issue.number)) referenced.push(issue.number)
       }
       if (entries.length < TIMELINE_PAGE_SIZE) break
     }
@@ -728,6 +733,25 @@ async function scanTimeline(ctx: SourceContext, round: Round, thread: Thread): P
   if (!referenced.length && !pulls.length) {
     ctx.state.set(marker, true)
     return
+  }
+  // Cross-referenced PRs in other repositories become context links on every Ticket linked to this Issue Thread: its
+  // channels, follows, context links and subscriptions. The PR Thread is a normal qualified PR thread, so badges show it
+  // under its own repository; its state fact is read once through the pull-facts guard.
+  const linked = ctx.tickets.open().filter(ticket => (ticket.channels ?? []).some(channel => channel.thread === thread.key)
+    || (ticket.follows ?? []).some(follow => follow.thread === thread.key)
+    || thread.subscriptions.includes(ticket.id) || thread.context?.includes(ticket.id) === true)
+  if (linked.length) {
+    for (const pull of pulls) {
+      const prThreadId = githubThreadId(pull.repository, pull.number, ctx.deployment.repository)
+      const ref = { source: SOURCE, id: prThreadId }
+      for (const ticket of linked) ctx.tickets.followForContext(ticket.id, ref)
+      const prKey = `${SOURCE}:${prThreadId}`
+      const current = ctx.threads.get(prKey)
+      ctx.threads.patch(prKey, { number: pull.number, isPr: true,
+        ...(typeof current?.meta.url === 'string' ? {} : { url: githubPage(pull.repository, pull.number, true) }),
+        ...(typeof current?.meta.title === 'string' ? {} : { title: pull.title ?? `#${pull.number}` }) })
+      await readPullFactsOnce(ctx, { number: pull.number, repository: pull.repository, threadId: prThreadId })
+    }
   }
   let own: z.infer<typeof IssueIdentity>
   try { own = await commands.api(IssueIdentity, `issues/${number}`) } catch (error) {
@@ -745,8 +769,8 @@ async function scanTimeline(ctx: SourceContext, round: Round, thread: Thread): P
   let parent: number | undefined = referenced[0]
   if (parent === undefined) {
     const primary = ctx.deployment.repository
-    for (const pullNumber of pulls) {
-      const prThread = `github:${githubThreadId(ctx.repository, pullNumber, primary)}`
+    for (const pull of pulls) {
+      const prThread = `github:${githubThreadId(pull.repository, pull.number, primary)}`
       const ticket = ctx.tickets.open().find(item => pullThreadsOf(item, true).includes(prThread))
       const target = ticket && issueTarget(ctx.triggers.get(ticket.origin.triggerId), primary)
       if (target && sameRepository(target.repository, ctx.repository) && target.number !== number) { parent = target.number; break }

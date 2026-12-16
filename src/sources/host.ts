@@ -78,6 +78,8 @@ export interface SourceContext {
     threadClosed(thread: ThreadRef, outcome: 'merged' | 'closed', at: string): void
     /** Reports that a person closed the Thread that started the Ticket, which withdraws the request and ends it. */
     requesterClosed(id: string, at: string): void
+    /** Links an open Ticket to a related Thread as context only; returns false when it already follows that Thread. */
+    followForContext(id: string, thread: ThreadRef): boolean
   }
   triggers: { get(id: string): Trigger | undefined; /** The newest Trigger on a Thread. */ latest(thread: string): Trigger | undefined }
   notify(message: OutboundMessage): void

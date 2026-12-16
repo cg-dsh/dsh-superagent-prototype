@@ -54,9 +54,13 @@ Decision: **one GitHub source, several repositories** (option B), because the ag
 - **A bound pull request links the Issues it covers as sub-issues**: GitHub refuses PR↔Issue relationships, so the
   Ticket's own Issue becomes the parent of every other covered Issue in the same repository, marked once per pair by
   `github-subissue:<parent thread>:<child number>`. An Issue that already has a parent is left alone.
-- **An Issue timeline links cross-referenced Issues**: Issue Threads the Source polls are scanned once each
-  (`github-subissue-scan:<issue thread>`, at most three a round); a cross-referenced Issue becomes the parent, and a
-  PR-only cross-reference falls back to that PR's Ticket Issue when one is known, otherwise nothing is linked.
+- **An Issue timeline links cross-referenced Issues and attaches cross-referenced PRs**: Issue Threads the Source
+  polls are scanned once each (`github-subissue-scan:<issue thread>`, at most three a round); a cross-referenced Issue
+  becomes the parent, and a PR-only cross-reference falls back to that PR's Ticket Issue when one is known, otherwise
+  nothing is linked. A cross-referenced PR in any watched repository is also attached as a context Thread to every
+  open Ticket linked to that Issue Thread (its channels, follows, context links or subscriptions), through
+  `followForContext`, with the qualified PR thread and its `state` read once through the `github-pull-facts` guard; the
+  Ticket still follows only its own PR threads.
 ## The layer beneath: every read is scoped to one repository
 
 `Commands.api(path, ...)` resolves the path under `repos/<commands.repository>/`, and every repository-scoped GitHub read
@@ -108,7 +112,7 @@ independent view of what it owes.
 | merge-time project move and Issue status (`moveToStatus`) | each Issue's channel thread, with the facts on the pull request's thread |
 | approval-time project move and Issue status (`approvePull`) | each covered Issue's own thread, with the facts on the pull request's thread |
 | PR sub-issue link (`relatePull`) | the Ticket's Issue repository: the Ticket's Issue is the parent of its covered Issues in that repository |
-| Issue timeline sub-issue link (`scanIssueRelations`) | the Issue thread's own repository, from its cross-referenced Issues |
+| Issue timeline links (`scanIssueRelations`) | the Issue thread's own repository for sub-issues; cross-referenced PRs keep their own repository when attached as context to the Tickets linked to that Issue Thread |
 
 ## Per-Ticket reconciliation: the ladder
 
