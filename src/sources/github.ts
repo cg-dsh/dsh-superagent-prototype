@@ -511,16 +511,29 @@ async function pollNotifications(ctx: SourceContext, round: Round): Promise<{ co
     ? await commands.accountPages(NotificationSchema, path, round.tally)
     : validItems(NotificationSchema, z.array(z.unknown()).parse(JSON.parse(body)), round.tally)
   const retries = { ...state.get(KV.github.retries) }
+  // A repository outside the watch list never gets repository-wide discovery, but a Thread explicitly tracked by a Ticket
+  // (through its subscriptions or context) still receives its notifications per-Thread.
+  const tracked = trackedThreadKeys(ctx)
   // Failed items from the previous round run first, followed by newly notified items in chronological order; each is read once.
   // They are keyed by thread id, so #12 in one repository and #12 in another are two reads with two read positions.
   const items = new Map<string, Retry>(Object.entries(retries))
   for (const notification of notifications.reverse()) {
-    // A notification names its repository; one the Source does not watch (an account may act elsewhere) is skipped.
-    const scope = watched.find(name => sameRepository(name, notification.repository.full_name))
-    if (!scope) continue
-    const address = githubAddress(notification.subject.url ?? '', scope)
+    const repositoryName = notification.repository.full_name
+    const watchedName = watched.find(name => sameRepository(name, repositoryName))
+    const address = githubAddress(notification.subject.url ?? '', repositoryName)
     if (!address || address.discussion) continue
-    const thread = githubThreadId(scope, address.number, repository)
+    let thread: string | undefined
+    if (watchedName) thread = githubThreadId(watchedName, address.number, repository)
+    else {
+      const trackedKey = [...tracked].find(key => {
+        if (!key.startsWith(`${SOURCE}:`)) return false
+        const id = key.slice(SOURCE.length + 1)
+        if (id.startsWith('ci:')) return false
+        return threadNumber(id) === address.number && sameRepository(threadRepository(id, repository), repositoryName)
+      })
+      if (!trackedKey) continue
+      thread = trackedKey.slice(SOURCE.length + 1)
+    }
     if (items.has(thread)) continue
     const { number, pr } = address
     items.set(thread, { since: [state.get(KV.github.cursor(thread)) ?? since, since].sort().at(-1)!, pr })
@@ -837,17 +850,21 @@ export async function pollTicketPulls(ctx: SourceContext, signal?: AbortSignal, 
     else observed(round, item.ticket.id).pulls.push(observation)
   }
 }
-/** Thread keys a Ticket tracks: its followed PR/Issue Threads, GitHub Channels, and context Threads subscribed to it. */
+/**
+ * Thread keys a Ticket tracks: its followed PR/Issue Threads, GitHub Channels, and context Threads subscribed to it. A
+ * Thread stays tracked while a Ticket still has a subscription or context link to it, including an ended Ticket whose
+ * comments can resume it; only a Thread no Ticket references drops out.
+ */
 function trackedThreadKeys(ctx: SourceContext): Set<string> {
   const keys = new Set<string>()
   const tickets = ctx.tickets.open()
-  const ids = new Set(tickets.map(ticket => ticket.id))
   for (const ticket of tickets) {
     for (const follow of ticket.follows ?? []) if (follow.thread.startsWith(`${SOURCE}:`)) keys.add(follow.thread)
     for (const channel of ticket.channels ?? []) if (channel.source === SOURCE) keys.add(channel.thread)
   }
   for (const thread of ctx.threads.subscribed(SOURCE)) {
-    if (thread.subscriptions.some(id => ids.has(id)) || (thread.context ?? []).some(id => ids.has(id))) keys.add(thread.key)
+    const linked = (id: string) => ctx.tickets.get(id) !== undefined
+    if (thread.subscriptions.some(linked) || (thread.context ?? []).some(linked)) keys.add(thread.key)
   }
   return keys
 }

@@ -21,8 +21,11 @@ Decision: **one GitHub source, several repositories** (option B), because the ag
   the very commands the source was given, so one repository reads exactly what it read before.
 - **The watched-repository list is discovery scope only**: it governs notifications and repository-wide streams that discover new work. A PR or Issue explicitly connected to a Ticket is tracked the same way in any repository the agent account can read, watched or not; the watch list never makes a third-party or follow-up reference invisible.
 - **One notification read per round**: `pollNotifications` reads the account's notifications once through
-  `Commands.account`, dispatches each by `notification.repository.full_name`, ignores repositories it does not watch, and
-  keys retries by thread id.
+  `Commands.account`, dispatches each by `notification.repository.full_name`, keys retries by thread id, and skips a
+  notification only when its repository is neither watched nor its Thread tracked (a subscribed/context Thread of a
+  Ticket, open or ended). A tracked Thread in an unwatched repository is processed per-Thread (its PR/Issue, comments and
+  reviews, creating its Trigger), with no repository-wide discovery. Threads stay tracked while a Ticket still has a
+  subscription or context link to them; after the existing two-week poll horizon, ordinary notifications still arrive.
 - **Everything repository-scoped runs per repository**, inside the one round loop: observed streams, default-branch CI,
   the PRs of open Tickets with their checks, the comment sweep and subscribed Threads. Stream cursors, the default-branch
   CI baseline, per-PR CI state and the sweep time are stored per repository; the primary keeps its existing keys. The
@@ -106,10 +109,11 @@ So the factory that builds the source context, not the poller, owns the scoping:
 ## One notification read, per-repository watchers for the rest
 
 The notifications list is account-wide and cannot be filtered to a repository, so it is read **once** per round by a
-single loop; each notification is dispatched to the context of its own repository (`notification.repository.full_name`,
-checked against `deployment.repositories`). Everything repository-scoped — pull requests and their checks, Issue state,
-the comment sweep, the observed streams — runs in one watcher per repository, each with its own scoped commands, its own
-cursor and its own part of the one round.
+single loop; each notification is dispatched to the context of its own repository (`notification.repository.full_name`),
+either watched or a repository of a Thread explicitly tracked by a Ticket. Untracked repositories are skipped.
+Everything repository-scoped — pull requests and their checks, Issue state, the comment sweep, the observed streams —
+runs through scoped commands for the watched repositories and, for an unwatched repository reached by tracked Threads,
+only those Threads; the observed streams and default-branch CI run only for watched repositories.
 
 That keeps the call volume at one notification read plus the repo-scoped work, and still gives each repository an
 independent view of what it owes.

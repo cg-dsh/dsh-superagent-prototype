@@ -1641,6 +1641,66 @@ describe('watching more than one GitHub repository', () => {
     h.store.close()
   })
 
+  it('processes notifications for tracked Threads in unwatched repositories per-Thread, and skips untracked ones', async () => {
+    const h = host({ deployment: testDeployment({ repositories: ['acme/widgets'] }) })
+    h.store.saveSettings({ ...h.store.settings(), sources: { ...h.store.settings().sources,
+      github: { enabled: true, config: { repository: 'acme/widgets', repositories: [] } } } })
+    const ticketId = 't1'
+    h.store.tickets.save({ ...openTicket(ticketId), execution: execution('fix') })
+    h.store.threads.save({ key: 'github:acme/thirdparty#167', ref: { source: 'github', id: 'acme/thirdparty#167' },
+      createdAt: '2026-09-01T00:00:00Z', subscriptions: [ticketId], correlated: [], pending: [],
+      meta: { number: 167, isPr: true, title: 'PR' } })
+    const when = new Date().toISOString()
+    const review = { id: 7001, body: 'Please fix the edge case.', state: 'APPROVED', user: { login: 'alice', type: 'User' },
+      submitted_at: when, html_url: 'https://github.com/acme/thirdparty/pull/167#pullrequestreview-7001' }
+    const pr = { number: 167, id: 16700, title: 'PR', state: 'open', html_url: 'https://github.com/acme/thirdparty/pull/167',
+      user: { login: 'agent-bot' }, body: '', created_at: '2026-09-08T00:00:00Z',
+      head: { sha: 'sha167', ref: 'feature', repo: { full_name: 'acme/thirdparty' } } }
+    const notify = (repository: string, number: number) => ({ id: `n-${repository}-${number}`, updated_at: when, reason: 'subscribed',
+      repository: { full_name: repository },
+      subject: { url: `https://api.github.com/repos/${repository}/pulls/${number}`, type: 'PullRequest', title: 'PR' } })
+    const reads = requests({
+      notifications: [notify('acme/thirdparty', 167), notify('acme/other', 12)],
+      'repos/acme/thirdparty/pulls/167': pr,
+      'repos/acme/thirdparty/issues/167/comments': [], 'repos/acme/thirdparty/pulls/167/comments': [],
+      'repos/acme/thirdparty/pulls/167/reviews': [review],
+      'repos/acme/other/pulls/12': pr, 'repos/acme/other/issues/12/comments': [], 'repos/acme/other/pulls/12/reviews': [],
+    })
+    h.receive.mockClear()
+    await pollRound(h)
+    const paths = reads.map(path => path.split('?')[0])
+    expect(paths).toContain('repos/acme/thirdparty/pulls/167')
+    expect(paths).toContain('repos/acme/thirdparty/pulls/167/reviews')
+    expect(paths).not.toContain('repos/acme/other/pulls/12')
+    const triggers = h.receive.mock.calls.map(([trigger]) => trigger)
+    expect(triggers).toContainEqual(expect.objectContaining({ source: 'github', human: true,
+      threads: [{ source: 'github', id: 'acme/thirdparty#167' }],
+      channel: expect.objectContaining({ source: 'github', thread: 'github:acme/thirdparty#167' }) }))
+    // No repository-wide discovery for the unwatched repository.
+    for (const discovery of ['repos/acme/thirdparty', 'repos/acme/thirdparty/issues', 'repos/acme/thirdparty/issues/comments',
+      'repos/acme/thirdparty/pulls/comments', 'repos/acme/thirdparty/issues/167/timeline']) expect(paths).not.toContain(discovery)
+    h.store.close()
+  })
+
+  it('keeps a tracked Thread swept per-Thread after its Ticket ended', async () => {
+    const h = host({ deployment: testDeployment({ repositories: ['acme/widgets'] }) })
+    h.store.saveSettings({ ...h.store.settings(), sources: { ...h.store.settings().sources,
+      github: { enabled: true, config: { repository: 'acme/widgets', repositories: [] } } } })
+    const recent = new Date().toISOString()
+    h.store.tickets.save({ ...openTicket('t1'), ended: { by: 'executor', outcome: 'merged', at: recent },
+      execution: execution('fix') })
+    h.store.threads.save({ key: 'github:acme/thirdparty#50', ref: { source: 'github', id: 'acme/thirdparty#50' },
+      createdAt: recent, lastAt: recent, subscriptions: ['t1'], correlated: [], pending: [],
+      meta: { number: 50, isPr: false, title: 'Issue' } })
+    const reads = requests({ notifications: [], 'repos/acme/thirdparty/issues/50/comments': [] })
+    await pollRound(h)
+    const paths = reads.map(path => path.split('?')[0])
+    expect(paths).toContain('repos/acme/thirdparty/issues/50/comments')
+    for (const discovery of ['repos/acme/thirdparty', 'repos/acme/thirdparty/issues', 'repos/acme/thirdparty/issues/comments',
+      'repos/acme/thirdparty/issues/50/timeline']) expect(paths).not.toContain(discovery)
+    h.store.close()
+  })
+
   it('reads each repository\'s observed streams and default-branch CI under its own cursors', async () => {
     const h = host({ deployment: deploymentOf() })
     h.store.saveSettings({ ...h.store.settings(), sources: { ...h.store.settings().sources,
