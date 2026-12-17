@@ -23,10 +23,10 @@ import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { githubKind, pollRound } from '../src/sources/github.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
-import { UserError, key, runningAssignment, said, threadKey, waitsForPerson, type Trigger } from '../src/core/index.ts'
+import { UserError, key, runningAssignment, said, threadKey, ticketStage, waitsForPerson, type Trigger } from '../src/core/index.ts'
 import { feishuTrigger } from '../src/sources/feishu.ts'
 import { feishuChannel } from '../src/sources/feishu-trigger.ts'
-import { commentTrigger, githubChannel, issueTrigger } from '../src/sources/github-trigger.ts'
+import { ciTrigger, commentTrigger, githubChannel, issueTrigger } from '../src/sources/github-trigger.ts'
 import { IM_WORDS } from '../src/infra/text.ts'
 import { observePull, pullOf } from '../src/sources/github-pull.ts'
 import { credentialHelper, workerGitConfig } from '../src/infra/environment.ts'
@@ -1518,7 +1518,7 @@ it('fails a ticket at once on a worker error that is not passing, and relays it'
   expect(relays(runtime.masterId).at(-1)).toMatchObject({ kind: 'worker_report', ticket: { ticket_id: ticket.id }, state: 'failed' })
 })
 
-it('refuses the main Session a bash command that runs sleep and a long job wait, as reports arrive by themselves, and no worker', async () => {
+it('refuses the main Session and workers a bash command that runs sleep and a long job wait, as reports arrive by themselves', async () => {
   const bash = (command: string) => ({ name: 'bash', arguments: { command, description: 'x' } })
   const main = guards.get(runtime.masterId)!
   for (const command of ['sleep 60; echo done', 'cd x && sleep 5', 'gh pr checks 7 || sleep 30', 'echo a\nsleep 90', 'while true; do sleep 30; done',
@@ -1567,14 +1567,76 @@ it('refuses the main Session a bash command that runs sleep and a long job wait,
   expect(main(timed('gh api repos/acme/widgets/pulls', { timeoutMs: 20_000 }))).toBeUndefined()
   expect(main({ name: 'job_output', arguments: { job_id: 'j', wait: true } })).toMatch(/^Reports/)
   expect(main({ name: 'job_output', arguments: { job_id: 'j', wait: true, timeout_ms: 5_000 } })).toBeUndefined()
-  // A worker waits for its own work as it needs, and its own repeated polls of a running job are refused too.
+  // A worker gets the same no-wait guard; its own repeated polls of a running job are refused too.
   const { sessionId } = await acceptedTicket()
-  expect(guards.get(sessionId)!(bash('sleep 60'))).toBeUndefined()
+  expect(guards.get(sessionId)!(bash('sleep 60'))).toMatch(/^Reports, follow_up notices, new candidates and a background job's end/)
   const workerJob = jobs.run(sessionId, 'tests')
   expect(guards.get(sessionId)!({ name: 'job_output', arguments: { job_id: workerJob } })).toBeUndefined()
   expect(guards.get(sessionId)!({ name: 'job_output', arguments: { job_id: workerJob } })).toMatch(/^Background job /)
   // The main Session's role says so.
   expect(masterPrompt).toContain('Worker reports, follow_up notices, new candidates and a background job\'s end, with its output, arrive by themselves as messages')
+})
+
+it('ends an Executor turn after repeated waiting refusals, kills its sleep jobs and keeps the Ticket ready for the next CI trigger', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  const worker = agents.get(sessionId)!
+  // A PR Thread the Ticket tracks, so a CI trigger can reach it and a Thread fact can explain the cancellation.
+  runtime.store.threads.save({ key: 'github:167', ref: { source: 'github', id: '167' }, createdAt: '2026-09-01T00:00:00Z',
+    subscriptions: [ticket.id], correlated: [], pending: [], meta: { number: 167, isPr: true, title: 'PR' } })
+  const first = jobs.run(sessionId, 'sleep 270; gh pr checks 1659 --repo Catglobe/Catglobe')
+  const second = jobs.run(sessionId, 'sleep 240; gh pr checks 1659 --repo Catglobe/Catglobe')
+  const guard = guards.get(sessionId)!
+  const bash = (command: string, background = false) => ({ name: 'bash',
+    arguments: { command, description: 'check', ...(background ? { run_in_background: true } : {}) } })
+  // A sleep-starting command is refused even as a background job, and a second one is refused too.
+  expect(guard(bash('sleep 270; gh pr checks 1659 --repo Catglobe/Catglobe', true))).toMatch(/^Reports, follow_up notices/)
+  expect(worker.cancel).not.toHaveBeenCalled()
+  expect(jobs.service.kill).not.toHaveBeenCalled()
+  expect(guard(bash('sleep 270; gh pr checks 1659 --repo Catglobe/Catglobe'))).toMatch(/^Reports, follow_up notices/)
+  expect(worker.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: true })
+  expect(jobs.service.kill).toHaveBeenCalledWith(first, sessionId, 'The no-wait guard ended the turn')
+  expect(jobs.service.kill).toHaveBeenCalledWith(second, sessionId, 'The no-wait guard ended the turn')
+  const notes = worker.inject.mock.calls.map(([message]) => JSON.stringify(message)).join('\n')
+  expect(notes).toContain('Your turn was ended because you kept waiting for CI')
+  expect(notes).toContain('the deployment wakes this Ticket when its checks change')
+  // The mocked DSH cancel only records the request; drive the idle event it emits in the real host.
+  worker.status = 'idle'
+  const ctx = (runtime as unknown as { ctx: Context }).ctx
+  ctx.emit('agent/status', { agent: worker, status: 'idle' } as never)
+  await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'waiting' }))
+  expect(runtime.store.tickets.get(ticket.id)!.ended).toBeUndefined()
+  expect(ticketStage(runtime.store.tickets.get(ticket.id)!)).toEqual({ stage: 'idle' })
+  const facts = runtime.store.threads.get('github:167')!.meta.facts as Record<string, { value: unknown }>
+  expect(Object.values(facts).some(fact => String(fact.value).includes('kept waiting for CI'))).toBe(true)
+  await vi.waitFor(() => expect(runtime.executor.slotUsage()).toMatchObject({ executing: 0, finishing: 0, starting: 0 }))
+  // A later CI trigger wakes the same worker again; the Ticket stayed open.
+  const trigger = ciTrigger({ number: 167, html_url: 'https://github.com/acme/widgets/pull/167', user: { login: 'agent-bot' } }, 1,
+    'GitHub PR #167 CI: 1 failed', '167')
+  runtime.receive(trigger)
+  await runtime.idle()
+  expect(runtime.store.tickets.get(ticket.id)!.inputs.some(input => input.kind === 'trigger' && input.triggerId === trigger.id)).toBe(true)
+  expect(deliveries.mock.calls.some(([call]) => call.sessionId === sessionId && call.text.includes('CI'))).toBe(true)
+})
+
+it('refuses a worker timeout, long job wait and pwsh sleep too, and resets the refusal count when the turn ends', async () => {
+  const { sessionId } = await acceptedTicket()
+  const worker = agents.get(sessionId)!
+  const guard = guards.get(sessionId)!
+  const emitTurnEnd = () => (runtime as unknown as { ctx: Context }).ctx.emit('session/event',
+    (worker as unknown as { session: never }).session, { type: 'turn/end', data: {} } as never)
+  expect(guard({ name: 'bash', arguments: { command: 'gh pr checks 1', description: 'check', timeoutMs: 280_000 } })).toMatch(/^Reports/)
+  emitTurnEnd()
+  expect(guard({ name: 'job_output', arguments: { job_id: 'j', wait: true, timeout_ms: 280_000 } })).toMatch(/^Reports/)
+  emitTurnEnd()
+  expect(guard({ name: 'pwsh', arguments: { command: 'sleep 270; gh pr checks 1', description: 'check' } })).toMatch(/^Reports/)
+  emitTurnEnd()
+  expect(worker.cancel).not.toHaveBeenCalled()
+  // The report tool resets the consecutive count as well.
+  expect(guard({ name: 'orchestrator_report', arguments: {} })).toBeUndefined()
+  expect(guard({ name: 'bash', arguments: { command: 'sleep 5', description: 'check' } })).toMatch(/^Reports/)
+  expect(worker.cancel).not.toHaveBeenCalled()
+  expect(guard({ name: 'bash', arguments: { command: 'sleep 5', description: 'check' } })).toMatch(/^Reports/)
+  expect(worker.cancel).toHaveBeenCalled()
 })
 
 it('reads the main Session\'s preset from a registry with or without presetForSession, and takes standard\'s caps when it cannot', async () => {

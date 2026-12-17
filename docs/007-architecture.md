@@ -527,7 +527,7 @@ The main Session also has DeepSeek Harness's `skill`, `bash`, `read`, `read_imag
 
 New main Sessions use `dsh-superagent-router` (`ROUTER_PRESET`). Shell commands and job waits return after 5 seconds. If the Web UI selects another preset before the first turn, `Sessions` restores this preset, or `WORKER_PRESET` for a worker.
 
-The `noWait` guard in `src/app/sessions.ts` refuses main-Session shell commands that invoke `sleep` at a command position, shell `timeoutMs` above 30 seconds, and `job_output` waits above 5 seconds. Reports and job results arrive automatically, so waiting only delays incoming candidates.
+The `noWait` guard in `src/app/sessions.ts` applies to every session role — main Session, Executor sessions and worker subagents: it refuses shell commands (bash/pwsh, foreground or `run_in_background`) that invoke `sleep`/`Start-Sleep` at a command position, shell `timeoutMs` above 30 seconds, `job_output` waits above 5 seconds, and repeated polls of a running job; no new sleep jobs can be launched. After two consecutive refusals in one turn the guard cancels the worker turn, injects the `No-wait guard` note, records a `No-wait guard` Thread fact, and kills and collects the turn's running shell jobs; the Ticket and Assignment stay open waiting/idle until the next CI trigger or person message. Master behaviour is unchanged.
 
 Existing main Sessions on `standard` also need explicit timeouts for foreground commands and job waits; otherwise that preset's defaults hold the step for 60 and 30 seconds respectively. The host determines the current preset through `presetForSession`, falls back to the Session projection or header, and assumes `standard` if it cannot read the value.
 

@@ -3,7 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type {} from '@deepseek-ai/dsh-jobs'
-import type { MessageId } from '@deepseek-ai/dsh-llm'
+import { freezeMessage, type MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-projection'
@@ -11,6 +11,7 @@ import { dirname } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
 import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
+import { killJobs } from '../executor/background.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects } from './effects.ts'
@@ -27,7 +28,7 @@ import type { RegisterTool, Tool } from './tools/tool.ts'
 export interface SessionsHost {
   /** DSH Cordis context: sessions, agents, persistence, and their events. */
   readonly context: Context
-  readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys'>
+  readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys' | 'threads' | 'read'>
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'compose' | 'skills'>
   readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending'>
   /** The `models` health entry, which reports managed sessions waiting on a model-budget retry. */
@@ -84,6 +85,11 @@ function profileMcpTools(agent: Agent): string[] {
 const NO_WAIT = 'Reports, follow_up notices, new candidates and a background job\'s end with its output arrive by themselves as messages; '
   + 'end the turn instead of waiting for them. Background jobs report themselves when they finish, so polling a running job in a loop '
   + 'is the waiting this rule forbids.'
+/** How many consecutive no-wait refusals end an Executor or worker-subagent turn. */
+const NO_WAIT_REFUSAL_LIMIT = 2
+/** The injected note when the no-wait guard ends a worker turn; the Thread fact says the same. */
+const NO_WAIT_TURN_ENDED = 'Your turn was ended because you kept waiting for CI; the deployment wakes this Ticket when its checks change — '
+  + 'report your state and end the turn instead. Run dsh-ci as a background job once if you need the CI result, then end your turn.'
 /** How soon a second poll of the same still-running job is the loop NO_WAIT forbids; a later check is allowed. */
 const JOB_POLL_WINDOW_MS = 120_000
 /** The refusal for a running job polled again inside the window; the job id says which completion to wait for. */
@@ -93,7 +99,7 @@ const jobPolling = (id: string): string =>
 const DEFAULT_WAIT = 'This shell waits up to 60 seconds by default: pass timeoutMs of at most 30000, or run_in_background, '
   + 'as a waiting step holds back new candidates.'
 /** `sleep` at a command position: the start, after ; & | ( { ! ` or a newline, or after a keyword or a command that runs it. */
-const SLEEP = /(?:^|[;&|({!`\n]|\b(?:do|then|else|elif|if|while|until|time|exec|nohup|command|env)\s)\s*(?:\S*\/)?sleep\b/
+const SLEEP = /(?:^|[;&|({!`\n]|\b(?:do|then|else|elif|if|while|until|time|exec|nohup|command|env)\s)\s*(?:\S*\/)?(?:sleep|start-sleep)\b/i
 /**
  * The main Session's guard: it refuses a bash command that runs sleep or asks to hold the step longer than 30 seconds, and a
  * job wait longer than 5 seconds. Under `standard`, as a main Session created before the router preset runs, the shell holds
@@ -125,9 +131,11 @@ function jobPollGuard(ctx: Context, sessionId: string): (execution?: { name: str
   }
 }
 
-function noWait({ name, arguments: input }: { name: string; arguments: unknown }, routed: () => boolean): string | undefined {
+function noWait(execution: { name: string; arguments: unknown } | undefined, routed: () => boolean): string | undefined {
+  if (!execution) return undefined
+  const { name, arguments: input } = execution
   const args = (input ?? {}) as { command?: unknown; timeoutMs?: unknown; run_in_background?: unknown; wait?: unknown; timeout_ms?: unknown }
-  if (name === 'bash') {
+  if (name === 'bash' || name === 'pwsh') {
     const sleeps = typeof args.command === 'string' && SLEEP.test(args.command)
     if (sleeps || typeof args.timeoutMs === 'number' && args.timeoutMs > 30_000) return NO_WAIT
     if (args.timeoutMs === undefined && args.run_in_background !== true && !routed()) return DEFAULT_WAIT
@@ -146,6 +154,9 @@ export class Sessions {
   /** Decorated agents mapped to their registered disposers and skill scope until the agent is disposed or `Sessions.dispose()` runs. */
   private readonly bindings = new Map<Agent, SessionBinding>()
   private readonly retryHealth = new RetryHealth()
+  /** Consecutive no-wait refusals per worker or worker subagent in its current turn. */
+  private readonly waitRefusals = new Map<Agent, number>()
+  private noWaitEnded = 0
   private readonly ctx: Context
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
   constructor(private readonly host: SessionsHost) {
@@ -159,11 +170,13 @@ export class Sessions {
   install(): void {
     const ctx = this.ctx
     ctx.on('agent/disposed', ({ agent }) => {
+      this.waitRefusals.delete(agent)
       this.release(agent)
       this.retryHealth.clear(agent.id); this.updateModelHealth()
     })
     ctx.on('session/event', (session, event) => {
       const agent = ctx.agents.get(session.id)
+      if (agent && event.type === 'turn/end') this.waitRefusals.delete(agent)
       const binding = agent && agent.session === session ? this.bindings.get(agent) : undefined
       if (!agent || !binding || binding.subagent) return
       this.retryHealth.observe(agent.id, event)
@@ -181,6 +194,7 @@ export class Sessions {
       })
     })
     ctx.on('agent/status', ({ agent, status }) => {
+      if (status === 'idle') this.waitRefusals.delete(agent)
       if (status === 'idle' && !this.host.closing()) { this.retryHealth.clear(agent.id); this.updateModelHealth() }
     })
   }
@@ -393,14 +407,52 @@ export class Sessions {
    * Whether a Session runs the router preset: as DSH's preset registry last selected it, read through the session projection
    * on a DSH whose registry has no `presetForSession`, else as it was created; `standard`, the safer caps, when unreadable.
    */
-  private routed(agent: Agent): boolean {
+  private selectedPreset(agent: Agent): string | undefined {
     try {
       const presets = this.ctx.get('agentPresets')
       const projections = this.ctx.get('sessionProjections')
       const selected = typeof presets?.presetForSession === 'function' ? presets.presetForSession(agent.session)
         : projections?.stateOf?.(agent.session, 'agentPreset')
-      return (selected ?? agent.session.header.agentPreset) === ROUTER_PRESET
-    } catch { return false }
+      return (selected ?? agent.session.header.agentPreset) as string | undefined
+    } catch { return undefined }
+  }
+  private routed(agent: Agent): boolean { return this.selectedPreset(agent) === ROUTER_PRESET }
+  /** Worker sessions also run a preset with 5-second shell and job waits; executor subagents use standard's longer defaults. */
+  private shortWait(agent: Agent): boolean {
+    const selected = this.selectedPreset(agent)
+    return selected === ROUTER_PRESET || selected === WORKER_PRESET
+  }
+  /**
+   * Counts a no-wait refusal on a worker or subagent and, at the threshold, ends its turn. The injected note says what will
+   * wake it next; running shell jobs (the sleep loops) are killed and collected, and a Thread fact records the same reason.
+   */
+  private noWaitRefused(agent: Agent, ticketId: string): void {
+    const count = (this.waitRefusals.get(agent) ?? 0) + 1
+    this.waitRefusals.set(agent, count)
+    if (count < NO_WAIT_REFUSAL_LIMIT) return
+    this.waitRefusals.delete(agent)
+    try { if (agent.status !== 'idle') agent.cancel?.({ kind: 'user' }, { keepInbox: true }) } catch { /* The turn is already gone. */ }
+    try {
+      const id = messageId(`no-wait:${agent.id}:${++this.noWaitEnded}`)
+      agent.inject?.(freezeMessage({ id, role: 'user', content: [{ type: 'text', text: NO_WAIT_TURN_ENDED }],
+        source: { kind: 'dsh-superagent', form: 'notice', summary: 'No-wait guard ended the turn' } }))
+    } catch { /* The Session may already be disposed. */ }
+    // Kill and collect every running shell job of the cancelled turn, so sleep loops do not linger or hold the worker slot.
+    void killJobs(this.ctx, agent.id, 'The no-wait guard ended the turn')
+      .catch(error => { try { this.ctx.logger.warn('dsh-superagent could not kill the no-wait jobs: %s', String(error)) } catch { /* Ignore logging failures. */ } })
+    try {
+      const ticket = this.host.store.tickets.get(ticketId)
+      if (ticket) {
+        const keys = new Set<string>()
+        for (const follow of ticket.follows ?? []) keys.add(follow.thread)
+        for (const channel of ticket.channels ?? []) keys.add(channel.thread)
+        for (const thread of this.host.store.read.subscribedThreads()) {
+          if (thread.subscriptions.includes(ticketId) || thread.context?.includes(ticketId)) keys.add(thread.key)
+        }
+        for (const key of keys) this.host.store.threads.describe(key, { facts: {
+          noWait: { label: { zh: '等待保护', en: 'No-wait guard' }, value: NO_WAIT_TURN_ENDED } } })
+      }
+    } catch { /* A Thread fact is best effort; the injected note and killed jobs still stand. */ }
   }
   /**
    * An Executor Session's tools: only the profile's work tools, which DSH requires to be known, and none once its ticket
@@ -416,9 +468,12 @@ export class Sessions {
       ...profileMcpTools(agent).filter(name => agent.ctx.tools.get(name, parent))]
     const polling = jobPollGuard(this.ctx, agent.id)
     return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(execution => {
+      if (execution?.name === 'orchestrator_report') this.waitRefusals.delete(agent)
       const current = store.tickets.get(ticketId)
       if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
-      return polling(execution)
+      const refusal = noWait(execution, () => this.shortWait(agent)) ?? polling(execution)
+      if (refusal) this.noWaitRefused(agent, ticketId)
+      return refusal
     })]
   }
   /**
