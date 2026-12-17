@@ -19,12 +19,29 @@ Decision: **one GitHub source, several repositories** (option B), because the ag
 - `Commands.for(repository)` resolves every path under that repository, and `SourceContext.scope(repository)` builds the
   context of one repository from the factory that owns the command layer. The primary repository's scoped context keeps
   the very commands the source was given, so one repository reads exactly what it read before.
+- **The watched-repository list is discovery scope only**: it governs notifications and repository-wide streams that discover new work. A PR or Issue explicitly connected to a Ticket is tracked the same way in any repository the agent account can read, watched or not; the watch list never makes a third-party or follow-up reference invisible.
 - **One notification read per round**: `pollNotifications` reads the account's notifications once through
   `Commands.account`, dispatches each by `notification.repository.full_name`, ignores repositories it does not watch, and
   keys retries by thread id.
 - **Everything repository-scoped runs per repository**, inside the one round loop: observed streams, default-branch CI,
   the PRs of open Tickets with their checks, the comment sweep and subscribed Threads. Stream cursors, the default-branch
-  CI baseline, per-PR CI state and the sweep time are stored per repository; the primary keeps its existing keys.
+  CI baseline, per-PR CI state and the sweep time are stored per repository; the primary keeps its existing keys. The
+  round's scope set is the watched repositories plus the repositories of tracked Threads (followed PRs, covered Issues,
+  context Issues and any Thread subscribed to an open Ticket); an unwatched repository reached this way is polled
+  per-Thread only — `pollTicketPulls` (on the Ticket's reconciliation ladder, with its existing conditional ETag reads),
+  `pollRequesterClosed` for its tracked channel Issues and `pollThreads` restricted to the tracked Thread keys, with no
+  `scanIssueRelations`. `pollRepository` (streams and default-branch CI) and `pollNotifications` run only for watched
+  repositories, so an unwatched repository never gets repository-wide discovery.
+- **The Executor report accepts explicit PR and Issue references**: `orchestrator_report` takes `pr_url` (a full GitHub
+  PR URL) and/or `pr_repository` with `pr_number`; the PR is read directly in that repository, bound as the Ticket's own
+  follow (`github:<owner/name>#<n>`) with its state recorded, and run through the normal approval/merge/board/relationship/CI
+  flows. It also takes `issues`: full GitHub Issue URLs or `owner/name#n` strings for every Issue the worker created or
+  wants tracked. Each becomes a context Thread of the Ticket via `followForContext`, patched with
+  `isPr: false`, number/title/URL and read once for `state`/`issueStatus`/`issueStatusCategory` through the existing
+  `github-issue-facts:<thread>` guard (so it shows on the Ticket's badge threads and is polled per-Thread, watched or
+  not). Malformed or unlocatable references fail the report with a clear message; a `ready` report naming a PR that
+  cannot be located or bound never silently completes the Ticket. `orchestrator_thread_follow` accepts the same GitHub
+  URLs or `owner/name#n` for any repository.
 - **Trigger ids and thread ids follow the repository**: the four trigger builders and `branchCiTrigger` take the thread id;
   a Trigger from another repository addresses `github:owner/name#n`, and `bindThread`/`threadClosed` use that same id.
 - **Per-Ticket `DSH_SUPERAGENT_GITHUB_REPOSITORY`** comes from the Ticket's own thread, so prepare clones and checks out
@@ -107,7 +124,8 @@ independent view of what it owes.
 | `pollChecks(ctx, round, number, pr)` | the scoped context's repository; the PR was read through it |
 | `failed(ctx, round, thread, error)` | the thread id, which names the repository |
 | notification reads | `notification.repository.full_name` |
-| Ticket pull requests (`pullRefsOf`, `pollTicketPulls`) | each followed PR thread's own repository, read through that repository's scoped context |
+| Ticket pull requests (`pullRefsOf`, `pollTicketPulls`) | each followed PR thread's own repository, read through that repository's scoped context; tracked Threads in unwatched repositories are polled per-Thread on the reconciliation ladder |
+| Executor report PR/Issue references (`pr_url`, `pr_repository`+`pr_number`, `issues`) | the explicitly named repository, read directly through its scoped context, watched or not |
 | bind an agent PR (`observePull`, `claimPull`) | the PR's repository, by the Ticket name in the branch, whatever repository the Ticket's Issue lives in |
 | the Execution environment | the Ticket's originating thread |
 | accept-time Issue status and project move (`acceptedTask`) | the Issue of the Ticket's origin Trigger, through `issueTarget` |

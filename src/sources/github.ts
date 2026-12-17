@@ -455,17 +455,24 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promi
   const lap = (name: string) => { const now = Date.now(); spent.push(`${name} ${((now - mark) / 1000).toFixed(1)}s`); mark = now }
   const notified = await pollNotifications(ctx, round).then(value => ({ value }), (error: unknown) => ({ error }))
   lap('notify')
-  // One context per watched repository: each repository's reads and records go through its own scope, in one round.
-  const repositories = ctx.deployment.repositories.length ? ctx.deployment.repositories : [ctx.deployment.repository]
+  // Watched repositories get discovery (notifications, streams, default-branch CI) and a full thread sweep;
+  // unwatched repositories reached through tracked Threads are read per-Thread only.
+  const watched = ctx.deployment.repositories.length ? ctx.deployment.repositories : [ctx.deployment.repository]
+  const tracked = trackedThreadKeys(ctx)
+  const repositories = trackedRepositories(ctx, watched, tracked)
   const scopes = repositories.map(repository => ctx.scope?.(repository) ?? ctx)
-  for (const scoped of scopes) await pollRepository(scoped, round)
+  const watchedScopes = watched.map(repository => ctx.scope?.(repository) ?? ctx)
+  for (const scoped of watchedScopes) await pollRepository(scoped, round)
   lap('streams')
   for (const scoped of scopes) await pollTicketPulls(scoped, signal, round)
   lap('pulls')
   for (const scoped of scopes) await pollRequesterClosed(scoped, round)
   lap('closed')
   settleReconciliations(ctx, round)
-  for (const scoped of scopes) await pollThreads(scoped, signal, round)
+  for (const scoped of scopes) {
+    const isWatched = watched.some(name => sameRepository(name, scoped.repository))
+    await pollThreads(scoped, signal, round, isWatched ? undefined : tracked)
+  }
   lap('threads')
   if ('error' in notified) throw notified.error
   const { count, interval } = notified.value
@@ -830,6 +837,42 @@ export async function pollTicketPulls(ctx: SourceContext, signal?: AbortSignal, 
     else observed(round, item.ticket.id).pulls.push(observation)
   }
 }
+/** Thread keys a Ticket tracks: its followed PR/Issue Threads, GitHub Channels, and context Threads subscribed to it. */
+function trackedThreadKeys(ctx: SourceContext): Set<string> {
+  const keys = new Set<string>()
+  const tickets = ctx.tickets.open()
+  const ids = new Set(tickets.map(ticket => ticket.id))
+  for (const ticket of tickets) {
+    for (const follow of ticket.follows ?? []) if (follow.thread.startsWith(`${SOURCE}:`)) keys.add(follow.thread)
+    for (const channel of ticket.channels ?? []) if (channel.source === SOURCE) keys.add(channel.thread)
+  }
+  for (const thread of ctx.threads.subscribed(SOURCE)) {
+    if (thread.subscriptions.some(id => ids.has(id)) || (thread.context ?? []).some(id => ids.has(id))) keys.add(thread.key)
+  }
+  return keys
+}
+/**
+ * The repositories this round reads: the watched list plus repositories of tracked Threads, even when unwatched. Unwatched
+ * repositories entered this way are read per-Thread only — no repository-wide streams, default-branch CI or sweeping of
+ * untracked Threads.
+ */
+function trackedRepositories(ctx: SourceContext, watched: readonly string[], tracked: ReadonlySet<string>): string[] {
+  const names = new Map<string, string>()
+  const add = (name?: string) => {
+    if (!name || !name.includes('/')) return
+    const id = name.toLowerCase()
+    if (!names.has(id)) names.set(id, name)
+  }
+  for (const name of watched) add(name)
+  const primary = primaryOf(ctx)
+  for (const key of tracked) {
+    if (!key.startsWith(`${SOURCE}:`)) continue
+    const id = key.slice(SOURCE.length + 1)
+    if (id.startsWith('ci:')) continue
+    add(threadRepository(id, primary))
+  }
+  return [...names.values()]
+}
 /** One page of a GitHub list read conditionally; a list with a next page is read in full and not kept, because an ETag describes only the page it came from. */
 async function polledPages<T>(ctx: SourceContext, round: Round, resource: string, thread: string, path: string,
   schema: z.ZodType<T>, full: () => Promise<T[]>): Promise<T[]> {
@@ -876,11 +919,13 @@ function nameThread(ctx: SourceContext, number: number, title: string): void {
   ctx.threads.describe(thread, { label: `#${number} ${title}`, facts: { number: { value: `#${number}` } } })
 }
 /** Polls subscribed Issue and PR Threads not already read in this round; a deleted (410) Issue is still polled within the horizon (costing one read) and does not fail the round. */
-export async function pollThreads(ctx: SourceContext, signal?: AbortSignal, round = newRound(signal)): Promise<void> {
+export async function pollThreads(ctx: SourceContext, signal?: AbortSignal, round = newRound(signal),
+  only?: ReadonlySet<string>): Promise<void> {
   // Comments arrive as notifications; re-reading every subscribed thread each round costs about 380 reads, more than the
   // hourly quota allows. A configured interval turns this into a reconciliation for whatever the notifications missed.
-  // Cross-referenced pull requests are a one-off backfill per Issue thread; scanning does not depend on the comment sweep.
-  await scanIssueRelations(ctx, round)
+  // Cross-referenced pull requests are a one-off backfill per Issue thread; scanning does not depend on the comment sweep,
+  // except in an unwatched repository reached only through tracked Threads: there the sweep touches those Threads only.
+  if (!only) await scanIssueRelations(ctx, round)
   const sweepSeconds = ctx.config<GithubConfig>(SOURCE)?.threadSweepSeconds ?? 0
   const repository = primaryOf(ctx)
   if (sweepSeconds > 0) {
@@ -899,7 +944,8 @@ export async function pollThreads(ctx: SourceContext, signal?: AbortSignal, roun
       throw error
     }
   }, thread => !sameRepository(threadRefRepository(ctx, thread.ref.id), ctx.repository)
-    || thread.meta.gone !== undefined || round.read.has(threadRefId(ctx, thread.ref.id)))
+    || thread.meta.gone !== undefined || round.read.has(threadRefId(ctx, thread.ref.id))
+    || (only !== undefined && !only.has(thread.key)))
 }
 async function pollThread(ctx: SourceContext, round: Round, thread: Thread): Promise<void> {
   // The default branch's CI Thread has no Issue or PR to read; its CI arrives as Triggers.

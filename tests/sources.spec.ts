@@ -1733,6 +1733,63 @@ describe('watching more than one GitHub repository', () => {
     h.store.close()
   })
 
+  it('polls tracked PRs and Issues in an unwatched repository per-thread, never discovering that repository, and wakes on failed CI', async () => {
+    const h = host({ deployment: testDeployment({ repositories: ['acme/widgets'] }) })
+    h.store.saveSettings({ ...h.store.settings(), sources: { ...h.store.settings().sources,
+      github: { enabled: true, config: { repository: 'acme/widgets', repositories: [] } } } })
+    const ticketId = 't1'
+    h.store.tickets.save({ ...openTicket(ticketId), execution: execution('fix-third'),
+      channels: [githubChannel(1608, 'https://github.com/acme/widgets/issues/1608')],
+      follows: [{ thread: 'github:acme/thirdparty#167', own: true }] })
+    const saveThread = (id: string, number: number, isPr: boolean, extra: Record<string, unknown> = {}) => h.store.threads.save({
+      key: `github:${id}`, ref: { source: 'github', id }, createdAt: '2026-09-01T00:00:00Z', lastAt: new Date().toISOString(),
+      subscriptions: ['t1'], correlated: [], pending: [], meta: { number, isPr, title: `#${number}` }, ...extra })
+    saveThread('acme/thirdparty#167', 167, true)
+    saveThread('acme/thirdparty#50', 50, false, { context: ['t1'] })
+    // A Thread the Ticket does not track must not be swept in an unwatched repository.
+    saveThread('acme/thirdparty#99', 99, false, { subscriptions: ['old'] })
+    let checks = [{ name: 'build', status: 'completed', conclusion: 'success' }]
+    const pr = { number: 167, id: 16700, title: 'Third party fix', state: 'open',
+      html_url: 'https://github.com/acme/thirdparty/pull/167', user: { login: 'agent-bot' }, body: '',
+      created_at: '2026-09-08T00:00:00Z', head: { sha: 'sha167', ref: 'agent/fix-third', repo: { full_name: 'acme/thirdparty' } } }
+    const issue = (repository: string, number: number) => ({ id: number, number, title: `Issue ${number}`, body: '', state: 'open',
+      created_at: '2026-09-08T00:00:00Z', updated_at: '2026-09-08T00:00:00Z',
+      html_url: `https://github.com/${repository}/issues/${number}`, user: { login: 'alice' }, pull_request: null })
+    const reads = requests({
+      notifications: [], 'repos/acme/widgets/issues/1608': issue('acme/widgets', 1608),
+      'repos/acme/thirdparty/pulls/167': pr,
+      'repos/acme/thirdparty/commits/sha167/check-runs': () => ({ check_runs: checks }),
+      'repos/acme/thirdparty/commits/sha167/statuses': [],
+      'repos/acme/thirdparty/issues/167/comments': [], 'repos/acme/thirdparty/pulls/167/comments': [],
+      'repos/acme/thirdparty/pulls/167/reviews': [], 'repos/acme/thirdparty/issues/50/comments': [],
+      'repos/acme/thirdparty/issues/99/comments': [],
+    })
+    h.receive.mockClear()
+    await pollRound(h)
+    const paths = reads.map(path => path.split('?')[0])
+    // The tracked PR, its checks and the tracked Issue's comments are read in their own repository.
+    expect(paths).toContain('repos/acme/thirdparty/pulls/167')
+    expect(paths).toContain('repos/acme/thirdparty/commits/sha167/check-runs')
+    expect(paths).toContain('repos/acme/thirdparty/commits/sha167/statuses')
+    expect(paths).toContain('repos/acme/thirdparty/issues/50/comments')
+    expect(paths).not.toContain('repos/acme/thirdparty/pulls/99')
+    expect(paths).not.toContain('repos/acme/thirdparty/issues/99/comments')
+    // No repository-wide discovery in the unwatched repository: streams, default-branch CI, timelines or other threads.
+    for (const discovery of ['repos/acme/thirdparty', 'repos/acme/thirdparty/issues', 'repos/acme/thirdparty/issues/comments',
+      'repos/acme/thirdparty/pulls/comments', 'repos/acme/thirdparty/issues/50/timeline']) {
+      expect(paths).not.toContain(discovery)
+    }
+    // A CI failure emits the qualified ciTrigger and wakes the Ticket that follows the PR Thread.
+    h.receive.mockClear()
+    checks = [{ name: 'build', status: 'completed', conclusion: 'failure' }]
+    await pollRound(h)
+    const ci = h.receive.mock.calls.map(([trigger]) => trigger).filter(trigger => trigger.meta.ci === true)
+    expect(ci).toContainEqual(expect.objectContaining({ source: 'github',
+      threads: [{ source: 'github', id: 'acme/thirdparty#167' }],
+      meta: expect.objectContaining({ number: 167, isPr: true, ci: true }) }))
+    expect(h.store.tickets.get(ticketId)!.inputs.some(input => input.kind === 'trigger' && input.triggerId === ci.at(-1)!.id)).toBe(true)
+    h.store.close()
+  })
   it('moves the Issue-side repository on the merge of a PR in another watched repository', async () => {
     const h = host({ deployment: deploymentOf() })
     h.store.saveSettings({ ...h.store.settings(), sources: { ...h.store.settings().sources,

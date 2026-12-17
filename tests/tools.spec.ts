@@ -8,6 +8,7 @@ import { RESOURCES } from '../src/app/resources.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { IM_WORDS, NOTE_WORDS } from '../src/infra/text.ts'
 import { CHAT, feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { ticketList } from '../src/app/views/tickets.ts'
 
 let h: Host
 beforeEach(async () => { h = await startRuntime() })
@@ -489,4 +490,86 @@ it('gives a worker the other messages of the request its ticket was accepted fro
   const page = await h.runTool(`worker-${ticket.id}`, 'orchestrator_read', { resource: `ticket/${ticket.id}` })
   expect(page).toMatchObject({ batch: [{ trigger_id: other, read: `trigger/${other}` }] })
   expect(await h.runTool(`worker-${ticket.id}`, 'orchestrator_read', { resource: `trigger/${other}` })).toMatchObject({ trigger_id: other })
+})
+
+it('tracks an explicitly reported PR and Issues in an unwatched repository, and refuses unresolved references', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const name = ticket.execution!.name
+  const issueReads: string[] = []
+  const prReads: string[] = []
+  let failIssue = false
+  let failPull = false
+  vi.mocked(Commands.prototype.gh).mockImplementation(async args => {
+    const path = String(args[1] ?? '')
+    if (args[1] === 'user') return { login: 'agent-bot' }
+    if (path.includes('/pulls/167')) {
+      prReads.push(path)
+      if (failPull) throw new Error('Not Found (HTTP 404)')
+      return { id: 16700, number: 167, title: 'Third party fix', state: 'open',
+        html_url: 'https://github.com/acme/thirdparty/pull/167', user: { login: 'agent-bot' }, body: '',
+        created_at: '2026-09-08T00:00:00Z', head: { sha: 'sha167', ref: `agent/${name}`, repo: { full_name: 'acme/thirdparty' } } }
+    }
+    if (path.includes('/issues/50')) {
+      issueReads.push(path)
+      if (failIssue) throw new Error('Not Found (HTTP 404)')
+      return { id: 50, number: 50, title: 'Follow-up bug', state: 'open', status: { name: 'Todo', category: 'planned' },
+        html_url: 'https://github.com/acme/thirdparty/issues/50', created_at: '2026-09-08T00:00:00Z', user: { login: 'agent-bot' } }
+    }
+    return { default_branch: 'master', permissions: { push: true } }
+  })
+  const result = await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Done and filed follow-up.',
+    pr_url: 'https://github.com/acme/thirdparty/pull/167', issues: ['https://github.com/acme/thirdparty/issues/50'] })
+  expect(result).toMatchObject({ reported: true })
+  const bound = h.runtime.store.tickets.get(ticket.id)!
+  // A ready report with an open, unapproved PR does not complete the Ticket.
+  expect(bound.ended).toBeUndefined()
+  expect(bound.follows).toEqual([{ thread: 'github:acme/thirdparty#167', own: true }])
+  expect(h.runtime.store.threads.get('github:acme/thirdparty#167')).toMatchObject({ subscriptions: [ticket.id],
+    meta: { number: 167, isPr: true, facts: { state: { value: 'open' } } } })
+  expect(h.runtime.store.threads.get('github:acme/thirdparty#50')).toMatchObject({ subscriptions: [ticket.id], context: [ticket.id],
+    meta: { number: 50, isPr: false, title: 'Follow-up bug', url: 'https://github.com/acme/thirdparty/issues/50',
+      facts: { state: { value: 'open' }, issueStatus: { value: 'Issue: Todo' }, issueStatusCategory: { value: 'planned' } } } })
+  expect(h.runtime.store.get(KV.github.issueFacts('acme/thirdparty#50'))).toBe(true)
+  // Both Threads are on the Ticket's badge threads.
+  const line = ticketList({ store: h.runtime.store, sources: h.runtime.sources, links: h.runtime.links() }, 'open', 0, 20)
+    .items.find(item => item.id === ticket.id)!
+  expect(line.threads.map(thread => thread.key)).toEqual(expect.arrayContaining(['github:acme/thirdparty#167', 'github:acme/thirdparty#50']))
+  // A repeated report does not read or subscribe the Issue again.
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'Still tracking.',
+    issues: ['https://github.com/acme/thirdparty/issues/50'] })
+  expect(issueReads).toHaveLength(1)
+  expect(h.runtime.store.threads.get('github:acme/thirdparty#50')!.subscriptions.filter(id => id === ticket.id)).toHaveLength(1)
+  expect(h.runtime.store.threads.get('github:acme/thirdparty#50')!.context).toEqual([ticket.id])
+  // repository+number is accepted as the explicit location too.
+  await expect(h.runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'Still tracking.',
+    pr_repository: 'acme/thirdparty', pr_number: 167 })).resolves.toMatchObject({ reported: true })
+  expect(prReads).toHaveLength(2)
+  // Malformed and unlocatable references fail the report with a clear message and leave the Ticket open with no new report.
+  const assignmentsBefore = h.runtime.store.tickets.get(ticket.id)!.assignments
+  await expect(h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Bad issue.',
+    issues: ['not-an-issue-reference'] })).rejects.toThrow(/issues\[0\]/)
+  expect(h.runtime.store.tickets.get(ticket.id)!.assignments).toEqual(assignmentsBefore)
+  failIssue = true
+  await expect(h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Unknown issue.',
+    issues: ['https://github.com/acme/thirdparty/issues/404'] })).rejects.toThrow(/Could not locate Issue/)
+  expect(h.runtime.store.tickets.get(ticket.id)!.ended).toBeUndefined()
+  failPull = true
+  await expect(h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Unknown PR.',
+    pr_url: 'https://github.com/acme/thirdparty/pull/999' })).rejects.toThrow(/Could not locate PR.*pass pr_url/s)
+  expect(h.runtime.store.tickets.get(ticket.id)!.ended).toBeUndefined()
+  expect(h.runtime.store.tickets.get(ticket.id)!.assignments).toEqual(assignmentsBefore)
+  // A report naming only an unlocatable pr_number also fails rather than completing the Ticket.
+  await expect(h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Unknown numbered PR.', pr_number: 4242 }))
+    .rejects.toThrow(/Could not locate PR.*pass pr_url/s)
+  expect(h.runtime.store.tickets.get(ticket.id)!.ended).toBeUndefined()
+})
+
+it('follows a GitHub Issue URL or owner/name#n in an unwatched repository as context', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  expect(await h.runTool(sessionId, 'orchestrator_thread_follow', { thread: 'https://github.com/acme/thirdparty/issues/77',
+    reason: 'Created in another repository.' })).toEqual({ followed: true, thread: 'github:acme/thirdparty#77' })
+  expect(await h.runTool(sessionId, 'orchestrator_thread_follow', { thread: 'acme/thirdparty#78',
+    reason: 'Another related Issue.' })).toEqual({ followed: true, thread: 'github:acme/thirdparty#78' })
+  expect(h.runtime.store.threads.get('github:acme/thirdparty#77')).toMatchObject({ subscriptions: [ticket.id], context: [ticket.id] })
+  expect(h.runtime.store.threads.get('github:acme/thirdparty#78')).toMatchObject({ subscriptions: [ticket.id], context: [ticket.id] })
 })
