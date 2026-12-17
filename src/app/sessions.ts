@@ -100,6 +100,42 @@ const DEFAULT_WAIT = 'This shell waits up to 60 seconds by default: pass timeout
   + 'as a waiting step holds back new candidates.'
 /** `sleep` at a command position: the start, after ; & | ( { ! ` or a newline, or after a keyword or a command that runs it. */
 const SLEEP = /(?:^|[;&|({!`\n]|\b(?:do|then|else|elif|if|while|until|time|exec|nohup|command|env)\s)\s*(?:\S*\/)?(?:sleep|start-sleep)\b/i
+/** One sleep invocation at a command position with its arguments, for the worker-only duration-aware check. */
+const SLEEP_CALL = /(?:^|[;&|({!`\n]|\b(?:do|then|else|elif|if|while|until|time|exec|nohup|command|env)\s)\s*(?:\S*\/)?(?:sleep|start-sleep)\b([^\n;&|(){}]*)/gi
+/** The seconds a sleep/Start-Sleep invocation asks for, or undefined when its argument is not a plain duration. */
+function sleepDuration(args: string): number | undefined {
+  const text = args.replace(/^[,;\s]+/, '').trim()
+  const sec = /(?:^|\s)(?:-seconds|-s)\s+([0-9]+(?:\.[0-9]+)?)/i.exec(text)
+  if (sec) return Number(sec[1])
+  const ms = /(?:^|\s)(?:-milliseconds|-m)\s+([0-9]+(?:\.[0-9]+)?)/i.exec(text)
+  if (ms) return Number(ms[1]) / 1000
+  let total = 0, found = false
+  for (const raw of text.split(/\s+/)) {
+    const token = raw.replace(/^["']|["']$/g, '')
+    if (!token || token.startsWith('-') || token.startsWith('>')) { if (found) break; continue }
+    const match = /^([0-9]+(?:\.[0-9]+)?)([smhd]?)$/i.exec(token)
+    if (!match) { if (found) break; continue }
+    found = true
+    const amount = Number(match[1]), unit = (match[2] ?? 's').toLowerCase()
+    total += unit === 'm' ? amount * 60 : unit === 'h' ? amount * 3600 : unit === 'd' ? amount * 86400 : amount
+  }
+  return found ? total : undefined
+}
+/**
+ * Worker sessions may run long builds and short helper sleeps, so only an actual wait is refused: a sleep of 30 seconds
+ * or more (including Start-Sleep durations), a sleep inside a loop, repeated sleeps at a command position, or an
+ * unreadable duration. `sleep 2 && make` stays allowed; `sleep 270; gh pr checks` does not.
+ */
+function workerSleepWait(command: string): boolean {
+  const calls = [...command.matchAll(SLEEP_CALL)]
+  if (!calls.length) return false
+  if (calls.length > 1) return true
+  if (/\b(?:while|until|for)\b/i.test(command)) return true
+  const duration = sleepDuration(calls[0]![1] ?? '')
+  return duration === undefined || duration >= WORKER_SLEEP_LIMIT_SECONDS
+}
+/** How long a worker sleep may legitimately run as script setup rather than waiting; the threshold of the worker guard. */
+const WORKER_SLEEP_LIMIT_SECONDS = 30
 /**
  * The main Session's guard: it refuses a bash command that runs sleep or asks to hold the step longer than 30 seconds, and a
  * job wait longer than 5 seconds. Under `standard`, as a main Session created before the router preset runs, the shell holds
@@ -141,6 +177,22 @@ function noWait(execution: { name: string; arguments: unknown } | undefined, rou
     if (args.timeoutMs === undefined && args.run_in_background !== true && !routed()) return DEFAULT_WAIT
   }
   if (name === 'job_output' && args.wait === true && (typeof args.timeout_ms === 'number' ? args.timeout_ms > 5_000 : !routed())) return NO_WAIT
+  return undefined
+}
+/**
+ * The worker guard refuses only waiting, never the length of work: long bash/pwsh timeouts and foreground/background
+ * builds are allowed, while long/loop/repeated sleeps, job waits beyond 5 seconds and repeated running-job polls are
+ * refused. `shortWait` is true for the 5-second worker/router presets and false for standard worker subagents.
+ */
+function workerWait(execution: { name: string; arguments: unknown } | undefined, shortWait: () => boolean): string | undefined {
+  if (!execution) return undefined
+  const { name, arguments: input } = execution
+  const args = (input ?? {}) as { command?: unknown; timeoutMs?: unknown; wait?: unknown; timeout_ms?: unknown }
+  if (name === 'bash' || name === 'pwsh') {
+    if (typeof args.command === 'string' && workerSleepWait(args.command)) return NO_WAIT
+    return undefined
+  }
+  if (name === 'job_output' && args.wait === true && (typeof args.timeout_ms === 'number' ? args.timeout_ms > 5_000 : !shortWait())) return NO_WAIT
   return undefined
 }
 
@@ -437,8 +489,16 @@ export class Sessions {
       agent.inject?.(freezeMessage({ id, role: 'user', content: [{ type: 'text', text: NO_WAIT_TURN_ENDED }],
         source: { kind: 'dsh-superagent', form: 'notice', summary: 'No-wait guard ended the turn' } }))
     } catch { /* The Session may already be disposed. */ }
-    // Kill and collect every running shell job of the cancelled turn, so sleep loops do not linger or hold the worker slot.
-    void killJobs(this.ctx, agent.id, 'The no-wait guard ended the turn')
+    // Kill and collect only the waiting/sleep jobs of the cancelled turn; legitimate running builds/tests keep going.
+    let keep: Set<string> | undefined
+    try {
+      const jobs = this.ctx.get('jobs')
+      keep = new Set<string>()
+      for (const job of jobs?.list(agent.id as SessionId) ?? []) {
+        if (job.owner === agent.id && (job.status === 'running' || job.status === 'stopping') && !workerSleepWait(job.label)) keep.add(job.id)
+      }
+    } catch { keep = undefined }
+    void killJobs(this.ctx, agent.id, 'The no-wait guard ended the turn', keep)
       .catch(error => { try { this.ctx.logger.warn('dsh-superagent could not kill the no-wait jobs: %s', String(error)) } catch { /* Ignore logging failures. */ } })
     try {
       const ticket = this.host.store.tickets.get(ticketId)
@@ -471,7 +531,7 @@ export class Sessions {
       if (execution?.name === 'orchestrator_report') this.waitRefusals.delete(agent)
       const current = store.tickets.get(ticketId)
       if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
-      const refusal = noWait(execution, () => this.shortWait(agent)) ?? polling(execution)
+      const refusal = workerWait(execution, () => this.shortWait(agent)) ?? polling(execution)
       if (refusal) this.noWaitRefused(agent, ticketId)
       return refusal
     })]

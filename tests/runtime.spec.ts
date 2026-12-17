@@ -1567,7 +1567,7 @@ it('refuses the main Session and workers a bash command that runs sleep and a lo
   expect(main(timed('gh api repos/acme/widgets/pulls', { timeoutMs: 20_000 }))).toBeUndefined()
   expect(main({ name: 'job_output', arguments: { job_id: 'j', wait: true } })).toMatch(/^Reports/)
   expect(main({ name: 'job_output', arguments: { job_id: 'j', wait: true, timeout_ms: 5_000 } })).toBeUndefined()
-  // A worker gets the same no-wait guard; its own repeated polls of a running job are refused too.
+  // A worker gets the waiting guard: long sleeps and repeated running-job polls are refused too.
   const { sessionId } = await acceptedTicket()
   expect(guards.get(sessionId)!(bash('sleep 60'))).toMatch(/^Reports, follow_up notices, new candidates and a background job's end/)
   const workerJob = jobs.run(sessionId, 'tests')
@@ -1585,6 +1585,8 @@ it('ends an Executor turn after repeated waiting refusals, kills its sleep jobs 
     subscriptions: [ticket.id], correlated: [], pending: [], meta: { number: 167, isPr: true, title: 'PR' } })
   const first = jobs.run(sessionId, 'sleep 270; gh pr checks 1659 --repo Catglobe/Catglobe')
   const second = jobs.run(sessionId, 'sleep 240; gh pr checks 1659 --repo Catglobe/Catglobe')
+  // A legitimate build running in the same Session must not be killed when the waiting guard ends the turn.
+  const build = jobs.run(sessionId, 'dotnet build src/App && ls wwwroot')
   const guard = guards.get(sessionId)!
   const bash = (command: string, background = false) => ({ name: 'bash',
     arguments: { command, description: 'check', ...(background ? { run_in_background: true } : {}) } })
@@ -1596,6 +1598,7 @@ it('ends an Executor turn after repeated waiting refusals, kills its sleep jobs 
   expect(worker.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: true })
   expect(jobs.service.kill).toHaveBeenCalledWith(first, sessionId, 'The no-wait guard ended the turn')
   expect(jobs.service.kill).toHaveBeenCalledWith(second, sessionId, 'The no-wait guard ended the turn')
+  expect(jobs.service.kill).not.toHaveBeenCalledWith(build, sessionId, 'The no-wait guard ended the turn')
   const notes = worker.inject.mock.calls.map(([message]) => JSON.stringify(message)).join('\n')
   expect(notes).toContain('Your turn was ended because you kept waiting for CI')
   expect(notes).toContain('the deployment wakes this Ticket when its checks change')
@@ -1603,6 +1606,7 @@ it('ends an Executor turn after repeated waiting refusals, kills its sleep jobs 
   worker.status = 'idle'
   const ctx = (runtime as unknown as { ctx: Context }).ctx
   ctx.emit('agent/status', { agent: worker, status: 'idle' } as never)
+  jobs.end(build)
   await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'waiting' }))
   expect(runtime.store.tickets.get(ticket.id)!.ended).toBeUndefined()
   expect(ticketStage(runtime.store.tickets.get(ticket.id)!)).toEqual({ stage: 'idle' })
@@ -1618,24 +1622,41 @@ it('ends an Executor turn after repeated waiting refusals, kills its sleep jobs 
   expect(deliveries.mock.calls.some(([call]) => call.sessionId === sessionId && call.text.includes('CI'))).toBe(true)
 })
 
-it('refuses a worker timeout, long job wait and pwsh sleep too, and resets the refusal count when the turn ends', async () => {
+it('allows long builds and short sleeps on workers, refuses only waiting forms, and resets the refusal count', async () => {
   const { sessionId } = await acceptedTicket()
   const worker = agents.get(sessionId)!
   const guard = guards.get(sessionId)!
   const emitTurnEnd = () => (runtime as unknown as { ctx: Context }).ctx.emit('session/event',
     (worker as unknown as { session: never }).session, { type: 'turn/end', data: {} } as never)
-  expect(guard({ name: 'bash', arguments: { command: 'gh pr checks 1', description: 'check', timeoutMs: 280_000 } })).toMatch(/^Reports/)
-  emitTurnEnd()
-  expect(guard({ name: 'job_output', arguments: { job_id: 'j', wait: true, timeout_ms: 280_000 } })).toMatch(/^Reports/)
-  emitTurnEnd()
-  expect(guard({ name: 'pwsh', arguments: { command: 'sleep 270; gh pr checks 1', description: 'check' } })).toMatch(/^Reports/)
-  emitTurnEnd()
+  // Long builds, foreground or background, and short script sleeps are work, not waiting: no refusal and no cancel.
+  for (const execution of [
+    { name: 'bash', arguments: { command: 'dotnet build src/App', description: 'build', timeoutMs: 120_000 } },
+    { name: 'bash', arguments: { command: 'dotnet test', description: 'test', timeoutMs: 600_000, run_in_background: true } },
+    { name: 'bash', arguments: { command: 'sleep 2 && make', description: 'build', timeoutMs: 600_000 } },
+    { name: 'bash', arguments: { command: 'sleep 29', description: 'setup' } },
+    { name: 'pwsh', arguments: { command: 'Start-Sleep -Milliseconds 500; dotnet test', description: 'test', timeoutMs: 600_000 } },
+    { name: 'pwsh', arguments: { command: 'dotnet build', description: 'build', timeoutMs: 600_000 } },
+  ]) expect(guard(execution), JSON.stringify(execution)).toBeUndefined()
+  expect(worker.cancel).not.toHaveBeenCalled()
+  // Actual waiting is still refused; reset the consecutive count between forms to check them all.
+  for (const execution of [
+    { name: 'bash', arguments: { command: 'sleep 30', description: 'wait' } },
+    { name: 'bash', arguments: { command: 'sleep 270; gh pr checks 1', description: 'check' } },
+    { name: 'bash', arguments: { command: 'sleep 270; gh pr checks 1', description: 'check', run_in_background: true } },
+    { name: 'pwsh', arguments: { command: 'Start-Sleep -Seconds 40; gh pr checks 1', description: 'check' } },
+    { name: 'bash', arguments: { command: 'while true; do sleep 2; done', description: 'loop' } },
+    { name: 'bash', arguments: { command: 'sleep 2; sleep 2', description: 'twice' } },
+    { name: 'job_output', arguments: { job_id: 'j', wait: true, timeout_ms: 280_000 } },
+  ]) {
+    expect(guard(execution), JSON.stringify(execution)).toMatch(/^Reports, follow_up notices/)
+    emitTurnEnd()
+  }
   expect(worker.cancel).not.toHaveBeenCalled()
   // The report tool resets the consecutive count as well.
   expect(guard({ name: 'orchestrator_report', arguments: {} })).toBeUndefined()
-  expect(guard({ name: 'bash', arguments: { command: 'sleep 5', description: 'check' } })).toMatch(/^Reports/)
+  expect(guard({ name: 'bash', arguments: { command: 'sleep 270', description: 'wait' } })).toMatch(/^Reports/)
   expect(worker.cancel).not.toHaveBeenCalled()
-  expect(guard({ name: 'bash', arguments: { command: 'sleep 5', description: 'check' } })).toMatch(/^Reports/)
+  expect(guard({ name: 'bash', arguments: { command: 'sleep 270', description: 'wait' } })).toMatch(/^Reports/)
   expect(worker.cancel).toHaveBeenCalled()
 })
 
