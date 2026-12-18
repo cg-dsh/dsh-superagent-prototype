@@ -211,6 +211,10 @@ export class Sessions {
   private noWaitEnded = 0
   /** Session ids already offered to the optional workspace registry's durable pin set in this process. */
   private readonly pinnedSessions = new Set<string>()
+  /** Workspace ids seen in the optional registry, so a top-of-list move happens once per newly appearing workspace. */
+  private readonly knownWorkspaces = new Set<string>()
+  private workspaceInitialDue = true
+  private workspaceTimer?: ReturnType<typeof setInterval>
   private readonly ctx: Context
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
   constructor(private readonly host: SessionsHost) {
@@ -271,6 +275,8 @@ export class Sessions {
     await this.decorate(result.agent)
     ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
+    this.startWorkspaceWatch()
+    this.keepWorkspaceFirst()
     return result.agent
   }
   /** Returns whether `sessionId` already holds the message delivered under `requestId`, or `false` if the session does not exist. */
@@ -423,11 +429,13 @@ export class Sessions {
     const master = agent.id === host.masterId()
     const ticket = master ? undefined : this.ticketOf(agent)
     if (!master && !ticket) { this.limitSubagent(agent); return }
-    // Keep the orchestrator and worker Sessions at the top of DSH's Workspaces list. The workspace registry is optional
-    // (tests and headless profiles may not provide it), and pinSession prepends to the registry-global pin order: the most
-    // recently pinned Session appears first, so a worker pinned after the orchestrator can sort above it; this code does
-    // not reorder or unpin the operator's own pins.
-    this.pinSession(agent.id)
+    // Keep only the orchestrator Session pinned; workers are intentionally not pinned so finished tickets do not fill the
+    // pinned area. DSH sorts a pinned Session first only inside its own workspace group (deriveGroups/sectionMembers per
+    // workspace), not above every workspace: workspace order is the registry's durable order, moved by drag-reorder via
+    // WorkspaceRegistry.insertBefore. The workspace registry is optional (tests and headless profiles may not provide it),
+    // and this code never reorders or unpins the operator's own pins.
+    if (master) this.pinSession(agent.id)
+    this.keepWorkspaceFirst()
     const binding: SessionBinding = { disposers: [] }
     this.bindings.set(agent, binding)
     this.retryHealth.restore(agent.id, agent.session.snapshotEvents())
@@ -524,9 +532,10 @@ export class Sessions {
     } catch { /* A Thread fact is best effort; the injected note and killed jobs still stand. */ }
   }
   /**
-   * Pins one managed Session through DSH's optional workspaceRegistry service. Pinning is durable and prepends to the
-   * registry-global order; one in-memory attempt per Session id avoids calling it on every re-bind/poll. Failures (for
-   * example an archived Session) are swallowed and logged, never delaying or failing startup or worker creation.
+   * Pins the orchestrator Session through DSH's optional workspaceRegistry service. Pinning is durable, like DSH's manual
+   * Pin action, and surfaces the Session at the top of its own workspace group's session list; it does not move the
+   * workspace itself. One in-memory attempt per Session id avoids calling it on every re-bind/poll. Failures (for example
+   * an archived Session) are swallowed and logged, never delaying or failing startup.
    */
   private pinSession(sessionId: string): void {
     if (this.pinnedSessions.has(sessionId)) return
@@ -538,6 +547,46 @@ export class Sessions {
     }
     try { void Promise.resolve(registry.pinSession(sessionId as SessionId)).catch(failed) }
     catch (error) { failed(error) }
+  }
+  /** Starts the low-frequency workspace-order check once, to notice workspaces DSH's own UI creates. */
+  private startWorkspaceWatch(): void {
+    if (this.workspaceTimer) return
+    const timer = setInterval(() => this.keepWorkspaceFirst(), 60_000)
+    timer.unref?.()
+    this.workspaceTimer = timer
+  }
+  /**
+   * Keeps the superagent workspace at the top of the durable workspace display order. The registry is optional; when it
+   * provides list() and insertBefore(), the superagent workspace is the one whose sessionIds contain the orchestrator
+   * master id. An initial pass moves it before the first workspace if needed, and each newly appearing workspace id triggers
+   * one more move because DSH prepends new workspaces. If the operator manually reorders the workspace and no new workspace
+   * appears, the order is left alone: the check is driven by workspace ids, not by every tick. There is no workspace-level
+   * pin in DSH; this is the registry's durable drag-reorder (WorkspaceRegistry.insertBefore).
+   */
+  private keepWorkspaceFirst(): void {
+    const registry = this.ctx.get('workspaceRegistry') as {
+      list?: () => readonly { id: string; sessionIds?: readonly string[] }[]
+      insertBefore?: (id: string, beforeId?: string) => Promise<readonly string[]> | unknown
+    } | undefined
+    if (!registry || typeof registry.list !== 'function' || typeof registry.insertBefore !== 'function') return
+    let workspaces: readonly { id: string; sessionIds?: readonly string[] }[]
+    try { workspaces = registry.list() } catch (error) { this.logWorkspaceMoveFailure(error); return }
+    if (!Array.isArray(workspaces)) return
+    const ids = workspaces.map(workspace => String(workspace.id))
+    const hasNew = ids.some(id => !this.knownWorkspaces.has(id))
+    for (const id of ids) this.knownWorkspaces.add(id)
+    if (!hasNew && !this.workspaceInitialDue) return
+    const masterId = this.host.masterId()
+    const superagent = workspaces.find((workspace: { id: string; sessionIds?: readonly string[] }) => (workspace.sessionIds ?? []).some((id: string) => String(id) === masterId))
+    if (!superagent) return
+    this.workspaceInitialDue = false
+    const first = workspaces[0]
+    if (!first || String(first.id) === String(superagent.id)) return
+    try { void Promise.resolve(registry.insertBefore(superagent.id, first.id)).catch(error => this.logWorkspaceMoveFailure(error)) }
+    catch (error) { this.logWorkspaceMoveFailure(error) }
+  }
+  private logWorkspaceMoveFailure(error: unknown): void {
+    try { this.ctx.logger.info('dsh-superagent could not move the superagent workspace to the top: %s', String(error)) } catch { /* Logging must not fail startup. */ }
   }
   /**
    * An Executor Session's tools: only the profile's work tools, which DSH requires to be known, and none once its ticket
@@ -614,5 +663,8 @@ export class Sessions {
     }
   }
   /** Releases prompt sections, skills, and tools registered by `Sessions` across all decorated agents. */
-  dispose(): void { for (const agent of [...this.bindings.keys()]) this.release(agent) }
+  dispose(): void {
+    if (this.workspaceTimer) { clearInterval(this.workspaceTimer); this.workspaceTimer = undefined }
+    for (const agent of [...this.bindings.keys()]) this.release(agent)
+  }
 }

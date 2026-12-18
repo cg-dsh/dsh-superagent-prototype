@@ -1821,17 +1821,65 @@ it('restarts a worker whose shell job the host stop ended with the recovery note
   expect(recovered.inputs).toEqual([expect.objectContaining({ kind: 'text', text: expect.stringContaining('host restarted') })])
 })
 
-it('pins the orchestrator and worker sessions through the optional workspace registry once each', async () => {
+it('pins only the orchestrator session through the optional workspace registry, once', async () => {
   const pinSession = (services.workspaceRegistry as { pinSession: ReturnType<typeof vi.fn> }).pinSession
   expect(pinSession.mock.calls.filter(([id]) => id === runtime.masterId)).toHaveLength(1)
   pinSession.mockClear()
   const { ticket, sessionId } = await acceptedTicket()
-  expect(pinSession.mock.calls.filter(([id]) => id === sessionId)).toHaveLength(1)
-  // A second bind of the same worker and master does not call pinSession again.
+  // Workers are deliberately not pinned, so finished tickets never fill the pinned area.
+  expect(pinSession.mock.calls.filter(([id]) => id === sessionId)).toHaveLength(0)
+  // A second bind of the worker and master does not call pinSession again.
   await runtime.sessions.ensure(sessionId, ticket.execution!.directory, ticket.title, 'worker')
   await runtime.sessions.ensure(runtime.masterId, directory, 'orchestrator', 'orchestrator')
-  expect(pinSession.mock.calls.filter(([id]) => id === sessionId)).toHaveLength(1)
+  expect(pinSession.mock.calls.filter(([id]) => id === sessionId)).toHaveLength(0)
   expect(pinSession.mock.calls.filter(([id]) => id === runtime.masterId)).toHaveLength(0)
+})
+
+it('moves the superagent workspace to the top at startup and when a new workspace appears, respecting manual reorder', async () => {
+  const masterId = runtime.masterId
+  const superagent = { id: 'ws-superagent', path: '/state/superagent', title: 'superagent', sessionIds: [masterId] }
+  const other = { id: 'ws-other', path: '/other', title: 'Other', sessionIds: [] }
+  let list = [other, superagent]
+  const insertBefore = vi.fn(async (_id: string, _before: string) => [])
+  services.workspaceRegistry = { create: async (cwd: string) => ({ id: cwd }), pinSession: vi.fn(async () => {}),
+    list: () => list, insertBefore } as never
+  await restart()
+  await runtime.ready
+  expect(insertBefore.mock.calls).toEqual([['ws-superagent', 'ws-other']])
+  // A new workspace (DSH prepends it) moves superagent back to the top once.
+  const newer = { id: 'ws-new', path: '/new', title: 'New', sessionIds: [] }
+  list = [newer, other, superagent]
+  await runtime.sessions.ensure('worker-extra', directory, 'Extra', 'worker')
+  expect(insertBefore.mock.calls).toHaveLength(2)
+  expect(insertBefore).toHaveBeenLastCalledWith('ws-superagent', 'ws-new')
+  // A manual reorder with no new workspace leaves the operator's order alone.
+  list = [other, superagent, newer]
+  await runtime.sessions.ensure('worker-extra-2', directory, 'Extra 2', 'worker')
+  expect(insertBefore.mock.calls).toHaveLength(2)
+})
+
+it('leaves an already-first superagent workspace alone and swallows a rejected workspace move', async () => {
+  const masterId = runtime.masterId
+  const superagent = { id: 'ws-superagent', path: '/state/superagent', title: 'superagent', sessionIds: [masterId] }
+  const other = { id: 'ws-other', path: '/other', title: 'Other', sessionIds: [] }
+  let rejectMove!: (error: Error) => void
+  const insertBefore = vi.fn((_id: string, _before?: string) => new Promise<readonly string[]>((_, reject) => { rejectMove = reject }))
+  services.workspaceRegistry = { create: async (cwd: string) => ({ id: cwd }), pinSession: vi.fn(async () => {}),
+    list: () => [superagent, other], insertBefore } as never
+  await restart()
+  await runtime.ready
+  expect(insertBefore).not.toHaveBeenCalled()
+  // When superagent is not first, a rejected insertBefore is swallowed and logged, leaving startup working.
+  services.workspaceRegistry = { create: async (cwd: string) => ({ id: cwd }), pinSession: vi.fn(async () => {}),
+    list: () => [other, superagent], insertBefore } as never
+  await restart()
+  await runtime.ready
+  const logger = (runtime as unknown as { ctx: Context }).ctx.logger
+  const info = vi.spyOn(logger, 'info').mockImplementation(() => {})
+  rejectMove(new Error('workspace move refused'))
+  await Promise.resolve(); await Promise.resolve()
+  expect(insertBefore).toHaveBeenCalledWith('ws-superagent', 'ws-other')
+  expect(info.mock.calls.some(call => String(call[0]).includes('could not move the superagent workspace'))).toBe(true)
 })
 
 it('works without a workspaceRegistry service and swallows a rejected pin', async () => {
@@ -1855,7 +1903,9 @@ it('works without a workspaceRegistry service and swallows a rejected pin', asyn
   expect(info.mock.calls.some(call => String(call[0]).includes('could not pin session'))).toBe(true)
   const { sessionId: nextWorker } = await acceptedTicket()
   expect(nextWorker).toMatch(/^worker-/)
-  expect(pinSession).toHaveBeenCalledWith(nextWorker)
+  // Only the orchestrator is pinned; the worker creation adds no pin call.
+  expect(pinSession).not.toHaveBeenCalledWith(nextWorker)
+  expect(pinSession).toHaveBeenCalledWith(runtime.masterId)
 })
 
 it('creates an Executor Session under the bundle\'s worker preset, and the main Session under its router preset', async () => {
