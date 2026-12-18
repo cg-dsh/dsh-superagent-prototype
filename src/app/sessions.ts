@@ -3,7 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type {} from '@deepseek-ai/dsh-jobs'
-import { freezeMessage, type MessageId } from '@deepseek-ai/dsh-llm'
+import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-projection'
@@ -87,7 +87,7 @@ const NO_WAIT = 'Reports, follow_up notices, new candidates and a background job
   + 'is the waiting this rule forbids.'
 /** How many consecutive no-wait refusals end an Executor or worker-subagent turn. */
 const NO_WAIT_REFUSAL_LIMIT = 2
-/** The injected note when the no-wait guard ends a worker turn; the Thread fact says the same. */
+/** The Thread fact recorded when the no-wait guard ends a worker turn; no user message is injected, so no new turn starts. */
 const NO_WAIT_TURN_ENDED = 'Your turn was ended because you kept waiting for CI; the deployment wakes this Ticket when its checks change — '
   + 'report your state and end the turn instead. Run dsh-ci as a background job once if you need the CI result, then end your turn.'
 /** How soon a second poll of the same still-running job is the loop NO_WAIT forbids; a later check is allowed. */
@@ -100,42 +100,20 @@ const DEFAULT_WAIT = 'This shell waits up to 60 seconds by default: pass timeout
   + 'as a waiting step holds back new candidates.'
 /** `sleep` at a command position: the start, after ; & | ( { ! ` or a newline, or after a keyword or a command that runs it. */
 const SLEEP = /(?:^|[;&|({!`\n]|\b(?:do|then|else|elif|if|while|until|time|exec|nohup|command|env)\s)\s*(?:\S*\/)?(?:sleep|start-sleep)\b/i
-/** One sleep invocation at a command position with its arguments, for the worker-only duration-aware check. */
-const SLEEP_CALL = /(?:^|[;&|({!`\n]|\b(?:do|then|else|elif|if|while|until|time|exec|nohup|command|env)\s)\s*(?:\S*\/)?(?:sleep|start-sleep)\b([^\n;&|(){}]*)/gi
-/** The seconds a sleep/Start-Sleep invocation asks for, or undefined when its argument is not a plain duration. */
-function sleepDuration(args: string): number | undefined {
-  const text = args.replace(/^[,;\s]+/, '').trim()
-  const sec = /(?:^|\s)(?:-seconds|-s)\s+([0-9]+(?:\.[0-9]+)?)/i.exec(text)
-  if (sec) return Number(sec[1])
-  const ms = /(?:^|\s)(?:-milliseconds|-m)\s+([0-9]+(?:\.[0-9]+)?)/i.exec(text)
-  if (ms) return Number(ms[1]) / 1000
-  let total = 0, found = false
-  for (const raw of text.split(/\s+/)) {
-    const token = raw.replace(/^["']|["']$/g, '')
-    if (!token || token.startsWith('-') || token.startsWith('>')) { if (found) break; continue }
-    const match = /^([0-9]+(?:\.[0-9]+)?)([smhd]?)$/i.exec(token)
-    if (!match) { if (found) break; continue }
-    found = true
-    const amount = Number(match[1]), unit = (match[2] ?? 's').toLowerCase()
-    total += unit === 'm' ? amount * 60 : unit === 'h' ? amount * 3600 : unit === 'd' ? amount * 86400 : amount
-  }
-  return found ? total : undefined
-}
+/** CI-status probes that mark a sleep loop as a CI wait rather than a local service/build wait. */
+const CI_PROBE = /(?:\bgh\s+pr\s+checks\b|\bgh\s+run\s+(?:watch|view)\b|\bgh\s+pr\s+view\b[^\n;&|]*--json\b[^\n;&|]*(?:checks|reviews|statusCheckRollup)|\bgh\s+api\b[^\n;&|]*(?:check-runs|statuses\/|\/statuses|\/reviews)|\bdsh-ci\b)/i
 /**
- * Worker sessions may run long builds and short helper sleeps, so only an actual wait is refused: a sleep of 30 seconds
- * or more (including Start-Sleep durations), a sleep inside a loop, repeated sleeps at a command position, or an
- * unreadable duration. `sleep 2 && make` stays allowed; `sleep 270; gh pr checks` does not.
+ * Only a sleep combined with a CI-status probe is a CI-wait loop on a worker. Plain sleeps and local service readiness
+ * loops (docker start, curl/until loops, `sleep 2 && make`, `sleep 270` by itself) are work; long job waits are
+ * controlled separately by the job_output guard.
  */
-function workerSleepWait(command: string): boolean {
-  const calls = [...command.matchAll(SLEEP_CALL)]
-  if (!calls.length) return false
-  if (calls.length > 1) return true
-  if (/\b(?:while|until|for)\b/i.test(command)) return true
-  const duration = sleepDuration(calls[0]![1] ?? '')
-  return duration === undefined || duration >= WORKER_SLEEP_LIMIT_SECONDS
+function workerCiWait(command: string): boolean {
+  return SLEEP.test(command) && CI_PROBE.test(command)
 }
-/** How long a worker sleep may legitimately run as script setup rather than waiting; the threshold of the worker guard. */
-const WORKER_SLEEP_LIMIT_SECONDS = 30
+/** A running job to kill when a waiting turn ends: a CI wait loop or a bare sleep, never a build/test/server job. */
+function waitingJobLabel(label: string): boolean {
+  return workerCiWait(label) || /^\s*(?:\S*\/)?(?:sleep|start-sleep)\b[^\n;&|]*$/i.test(label)
+}
 /**
  * The main Session's guard: it refuses a bash command that runs sleep or asks to hold the step longer than 30 seconds, and a
  * job wait longer than 5 seconds. Under `standard`, as a main Session created before the router preset runs, the shell holds
@@ -180,19 +158,20 @@ function noWait(execution: { name: string; arguments: unknown } | undefined, rou
   return undefined
 }
 /**
- * The worker guard refuses only waiting, never the length of work: long bash/pwsh timeouts and foreground/background
- * builds are allowed, while long/loop/repeated sleeps, job waits beyond 5 seconds and repeated running-job polls are
- * refused. `shortWait` is true for the 5-second worker/router presets and false for standard worker subagents.
+ * The worker guard refuses only actual waiting, never the length of work: all shell timeoutMs values and
+ * foreground/background builds, tests and service scripts are allowed. A sleep is refused only when paired with a CI
+ * status probe (a CI polling loop); a job wait is refused only above 30 seconds; repeated polls of a still-running job
+ * are refused by jobPollGuard. Main Session keeps its separate full noWait guard.
  */
-function workerWait(execution: { name: string; arguments: unknown } | undefined, shortWait: () => boolean): string | undefined {
+function workerWait(execution: { name: string; arguments: unknown } | undefined): string | undefined {
   if (!execution) return undefined
   const { name, arguments: input } = execution
   const args = (input ?? {}) as { command?: unknown; timeoutMs?: unknown; wait?: unknown; timeout_ms?: unknown }
   if (name === 'bash' || name === 'pwsh') {
-    if (typeof args.command === 'string' && workerSleepWait(args.command)) return NO_WAIT
+    if (typeof args.command === 'string' && workerCiWait(args.command)) return NO_WAIT
     return undefined
   }
-  if (name === 'job_output' && args.wait === true && (typeof args.timeout_ms === 'number' ? args.timeout_ms > 5_000 : !shortWait())) return NO_WAIT
+  if (name === 'job_output' && args.wait === true && typeof args.timeout_ms === 'number' && args.timeout_ms > 30_000) return NO_WAIT
   return undefined
 }
 
@@ -208,7 +187,6 @@ export class Sessions {
   private readonly retryHealth = new RetryHealth()
   /** Consecutive no-wait refusals per worker or worker subagent in its current turn. */
   private readonly waitRefusals = new Map<Agent, number>()
-  private noWaitEnded = 0
   /** Session ids already offered to the optional workspace registry's durable pin set in this process. */
   private readonly pinnedSessions = new Set<string>()
   /** Workspace ids seen in the optional registry, so a top-of-list move happens once per newly appearing workspace. */
@@ -486,14 +464,10 @@ export class Sessions {
     } catch { return undefined }
   }
   private routed(agent: Agent): boolean { return this.selectedPreset(agent) === ROUTER_PRESET }
-  /** Worker sessions also run a preset with 5-second shell and job waits; executor subagents use standard's longer defaults. */
-  private shortWait(agent: Agent): boolean {
-    const selected = this.selectedPreset(agent)
-    return selected === ROUTER_PRESET || selected === WORKER_PRESET
-  }
   /**
-   * Counts a no-wait refusal on a worker or subagent and, at the threshold, ends its turn. The injected note says what will
-   * wake it next; running shell jobs (the sleep loops) are killed and collected, and a Thread fact records the same reason.
+   * Counts a waiting refusal on a worker or subagent and, at the threshold, ends its turn without injecting any message —
+   * injecting a user message would wake a fresh turn. The Thread fact explains the cancellation and what wakes the worker;
+   * only waiting/sleep jobs are killed and collected so legitimate builds and tests keep running.
    */
   private noWaitRefused(agent: Agent, ticketId: string): void {
     const count = (this.waitRefusals.get(agent) ?? 0) + 1
@@ -501,18 +475,13 @@ export class Sessions {
     if (count < NO_WAIT_REFUSAL_LIMIT) return
     this.waitRefusals.delete(agent)
     try { if (agent.status !== 'idle') agent.cancel?.({ kind: 'user' }, { keepInbox: true }) } catch { /* The turn is already gone. */ }
-    try {
-      const id = messageId(`no-wait:${agent.id}:${++this.noWaitEnded}`)
-      agent.inject?.(freezeMessage({ id, role: 'user', content: [{ type: 'text', text: NO_WAIT_TURN_ENDED }],
-        source: { kind: 'dsh-superagent', form: 'notice', summary: 'No-wait guard ended the turn' } }))
-    } catch { /* The Session may already be disposed. */ }
     // Kill and collect only the waiting/sleep jobs of the cancelled turn; legitimate running builds/tests keep going.
     let keep: Set<string> | undefined
     try {
       const jobs = this.ctx.get('jobs')
       keep = new Set<string>()
       for (const job of jobs?.list(agent.id as SessionId) ?? []) {
-        if (job.owner === agent.id && (job.status === 'running' || job.status === 'stopping') && !workerSleepWait(job.label)) keep.add(job.id)
+        if (job.owner === agent.id && (job.status === 'running' || job.status === 'stopping') && !waitingJobLabel(job.label)) keep.add(job.id)
       }
     } catch { keep = undefined }
     void killJobs(this.ctx, agent.id, 'The no-wait guard ended the turn', keep)
@@ -605,7 +574,7 @@ export class Sessions {
       if (execution?.name === 'orchestrator_report') this.waitRefusals.delete(agent)
       const current = store.tickets.get(ticketId)
       if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
-      const refusal = workerWait(execution, () => this.shortWait(agent)) ?? polling(execution)
+      const refusal = workerWait(execution) ?? polling(execution)
       if (refusal) this.noWaitRefused(agent, ticketId)
       return refusal
     })]

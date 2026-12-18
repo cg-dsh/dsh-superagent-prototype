@@ -5,7 +5,7 @@ import { latestAssignment, liveTicket, runningAssignment } from './model.ts'
 import type { ReportState, Ticket } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
-import { automatic, type Tickets } from './tickets.ts'
+import { automatic, isStatusRequest, type Tickets } from './tickets.ts'
 
 /** What an Assignment reports: a worker's report, or the Executor's own (`waiting` after an idle turn, `failed` after an error). */
 export interface WorkerReport {
@@ -111,6 +111,9 @@ export class Assignments extends EnginePart {
     const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
     if (!assignment) throw new UserError('unknownAssignment')
     if (assignment.state === 'ended') throw new UserError('assignmentEnded')
+    // A status-only request answered with progress is "no change": keep the prior waiting report and stage, so the
+    // Ticket never flips to working without live work. Waiting/ready answers are still recorded normally below.
+    if (report.state === 'progress' && isStatusRequest(ticket.inputs.at(-1))) return ticket
     const at = this.now()
     const previous = ticket.attention
     const ask = (question: string) => ({ id: key('attention', ticketId, question, at), question, ...(report.askedBy ? { triggerId: report.askedBy } : {}) })
