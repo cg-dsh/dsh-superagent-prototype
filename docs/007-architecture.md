@@ -234,7 +234,7 @@ Validation inherits an omitted base from the saved override, drops removed parts
 
 ### Sessions
 
-`Sessions` (`src/app/sessions.ts`) manages DeepSeek Harness Sessions for both roles. `ensure` creates a Session with its role's model. `install` follows agent events and registers prompts, skills and tools for managed Sessions.
+`Sessions` (`src/app/sessions.ts`) manages DeepSeek Harness Sessions for both roles. `ensure` creates a Session with its role's model. `install` follows agent events and registers prompts, skills and tools for managed Sessions. When a managed orchestrator or worker Session is created or bound, `Sessions` calls the optional `workspaceRegistry.pinSession(sessionId)` (via `ctx.get('workspaceRegistry')`) once per Session id; the durable registry pin puts the superagent's sessions at the top of DSH's Workspaces list, the same as DSH's manual Pin action. `pinSession` prepends to the registry-global order, so the most recently pinned session appears first and a worker pinned after the orchestrator can appear above it; this code never unpins or reorders. A missing registry does nothing, and a rejection (for example an archived session) is swallowed and logged at info so startup and worker creation continue.
 
 `prompt` delivers once per request id, and is where the orchestrator's headroom is checked before anything reaches it. `promptUsage` returns the last request's prompt size with the seq and `time` of its usage event, and `replaceMasterHistory` returns the seq of the replacement event it appended; Runtime compares the seqs so a replacement does not cause another on the following delivery, and measures idle from the time. `relay` and `notify` enqueue main-Session messages handled by the `relay` and `notice` effects. `src/app/notices.ts` defines their content; `delivery` checks whether a message arrived.
 
@@ -315,7 +315,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/core/ids.ts` | `key`: ids derived from their inputs, equal for equal inputs |
 | `src/core/memory.ts` | `MemoryRepositories`: the Store's repositories in memory, in the Store's order and with its nested rollback, for domain tests |
 | `src/core/index.ts` | The core's exports |
-| `src/app/runtime.ts` | The Runtime, the composition root, with its start and stop, and the orchestrator-history rotation: the hard 300,000-token limit, or a cold session idle 30 minutes above 80,000 tokens, at most once per model request |
+| `src/app/runtime.ts` | The Runtime, the composition root, with its start and stop, the orchestrator-history rotation (hard 300,000-token limit, or a cold session idle 30 minutes above 80,000 tokens, at most once per model request), and the orchestrator/worker sessions pinned at startup/bind via the optional workspaceRegistry |
 | `src/app/setup.ts` | Setup, and `setupChanged`, whether a save changes a field setup reads |
 | `src/app/passes.ts` | Passes, the pass scheduler |
 | `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
@@ -331,7 +331,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/prompts.ts` | Prompts, `builtInParts`, the built-in parts a team may override, and `promptParts`, the order of a role's prompt sections |
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
-| `src/app/sessions.ts` | Sessions; `promptUsage` pairs the last request's prompt size with its usage event's seq, and `replaceMasterHistory` returns the seq of the replacement event, so Runtime rotates once per request rather than once per delivery; its role allowlists keep the profile's `mcp__*` tools, discovered from the agent's tool registry at each bind, for the main Session and for Executors |
+| `src/app/sessions.ts` | Sessions; pins each created/bound orchestrator and worker Session once through the optional workspaceRegistry so they surface in the Workspaces list; `promptUsage` pairs the last request's prompt size with its usage event's seq, and `replaceMasterHistory` returns the seq of the replacement event, so Runtime rotates once per request rather than once per delivery; its role allowlists keep the profile's `mcp__*` tools, discovered from the agent's tool registry at each bind, for the main Session and for Executors |
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and seeds a new Session with its role's model |

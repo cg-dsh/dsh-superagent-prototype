@@ -209,7 +209,7 @@ beforeEach(async () => {
     inspect: vi.fn(async () => ({ events: [] })),
   }
   jobs = jobRegistry()
-  services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) }, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }, jobs: jobs.service }
+  services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) }, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }), pinSession: vi.fn(async () => {}) }, permissionPresets: { set: () => {} }, subprocess, webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }, jobs: jobs.service }
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   for (const cli of [AGENT(), OTHER(), BOT()]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
   const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store); store.close()
@@ -1819,6 +1819,43 @@ it('restarts a worker whose shell job the host stop ended with the recovery note
   const recovered = next.store.tickets.get(ticket.id)!
   expect(recovered.assignments.map(item => item.state)).toEqual(['ended', expect.stringMatching(/^(pending|running)$/)])
   expect(recovered.inputs).toEqual([expect.objectContaining({ kind: 'text', text: expect.stringContaining('host restarted') })])
+})
+
+it('pins the orchestrator and worker sessions through the optional workspace registry once each', async () => {
+  const pinSession = (services.workspaceRegistry as { pinSession: ReturnType<typeof vi.fn> }).pinSession
+  expect(pinSession.mock.calls.filter(([id]) => id === runtime.masterId)).toHaveLength(1)
+  pinSession.mockClear()
+  const { ticket, sessionId } = await acceptedTicket()
+  expect(pinSession.mock.calls.filter(([id]) => id === sessionId)).toHaveLength(1)
+  // A second bind of the same worker and master does not call pinSession again.
+  await runtime.sessions.ensure(sessionId, ticket.execution!.directory, ticket.title, 'worker')
+  await runtime.sessions.ensure(runtime.masterId, directory, 'orchestrator', 'orchestrator')
+  expect(pinSession.mock.calls.filter(([id]) => id === sessionId)).toHaveLength(1)
+  expect(pinSession.mock.calls.filter(([id]) => id === runtime.masterId)).toHaveLength(0)
+})
+
+it('works without a workspaceRegistry service and swallows a rejected pin', async () => {
+  delete (services as Record<string, unknown>).workspaceRegistry
+  await restart()
+  await runtime.ready
+  runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
+  const { sessionId } = await acceptedTicket()
+  expect(sessionId).toMatch(/^worker-/)
+  // A rejecting pin (an archived Session) neither fails startup nor the worker; it is logged at info.
+  let rejectPin!: (error: Error) => void
+  const pinSession = vi.fn((_id: string) => new Promise<void>((_, reject) => { rejectPin = reject }))
+  services.workspaceRegistry = { create: async (cwd: string) => ({ id: cwd }), pinSession }
+  await restart()
+  await runtime.ready
+  runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
+  const logger = (runtime as unknown as { ctx: Context }).ctx.logger
+  const info = vi.spyOn(logger, 'info').mockImplementation(() => {})
+  rejectPin(new Error('Session is archived'))
+  await Promise.resolve(); await Promise.resolve()
+  expect(info.mock.calls.some(call => String(call[0]).includes('could not pin session'))).toBe(true)
+  const { sessionId: nextWorker } = await acceptedTicket()
+  expect(nextWorker).toMatch(/^worker-/)
+  expect(pinSession).toHaveBeenCalledWith(nextWorker)
 })
 
 it('creates an Executor Session under the bundle\'s worker preset, and the main Session under its router preset', async () => {

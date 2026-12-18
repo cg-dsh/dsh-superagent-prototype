@@ -209,6 +209,8 @@ export class Sessions {
   /** Consecutive no-wait refusals per worker or worker subagent in its current turn. */
   private readonly waitRefusals = new Map<Agent, number>()
   private noWaitEnded = 0
+  /** Session ids already offered to the optional workspace registry's durable pin set in this process. */
+  private readonly pinnedSessions = new Set<string>()
   private readonly ctx: Context
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
   constructor(private readonly host: SessionsHost) {
@@ -255,9 +257,11 @@ export class Sessions {
     const ctx = this.ctx
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
     if ('error' in result && result.error.code === 'session/not-found') {
-      const workspace = await ctx.workspaceRegistry.create(cwd)
+      // The workspace registry is optional in headless fixtures; when absent, the working directory names the workspace.
+      const workspaces = ctx.get('workspaceRegistry') as { create?: (cwd: string) => Promise<{ id: string }> } | undefined
+      const workspace = workspaces && typeof workspaces.create === 'function' ? await workspaces.create(cwd) : { id: cwd as never }
       // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
-      await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
+      await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id as never,
         agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET })
       result = await ctx.sessionController.resolveAgent(id as SessionId)
     }
@@ -419,6 +423,11 @@ export class Sessions {
     const master = agent.id === host.masterId()
     const ticket = master ? undefined : this.ticketOf(agent)
     if (!master && !ticket) { this.limitSubagent(agent); return }
+    // Keep the orchestrator and worker Sessions at the top of DSH's Workspaces list. The workspace registry is optional
+    // (tests and headless profiles may not provide it), and pinSession prepends to the registry-global pin order: the most
+    // recently pinned Session appears first, so a worker pinned after the orchestrator can sort above it; this code does
+    // not reorder or unpin the operator's own pins.
+    this.pinSession(agent.id)
     const binding: SessionBinding = { disposers: [] }
     this.bindings.set(agent, binding)
     this.retryHealth.restore(agent.id, agent.session.snapshotEvents())
@@ -513,6 +522,22 @@ export class Sessions {
           noWait: { label: { zh: '等待保护', en: 'No-wait guard' }, value: NO_WAIT_TURN_ENDED } } })
       }
     } catch { /* A Thread fact is best effort; the injected note and killed jobs still stand. */ }
+  }
+  /**
+   * Pins one managed Session through DSH's optional workspaceRegistry service. Pinning is durable and prepends to the
+   * registry-global order; one in-memory attempt per Session id avoids calling it on every re-bind/poll. Failures (for
+   * example an archived Session) are swallowed and logged, never delaying or failing startup or worker creation.
+   */
+  private pinSession(sessionId: string): void {
+    if (this.pinnedSessions.has(sessionId)) return
+    const registry = this.ctx.get('workspaceRegistry') as { pinSession?: (id: SessionId) => Promise<void> | void } | undefined
+    if (!registry || typeof registry.pinSession !== 'function') return
+    this.pinnedSessions.add(sessionId)
+    const failed = (error: unknown) => {
+      try { this.ctx.logger.info('dsh-superagent could not pin session %s: %s', sessionId, String(error)) } catch { /* Logging must not fail startup. */ }
+    }
+    try { void Promise.resolve(registry.pinSession(sessionId as SessionId)).catch(failed) }
+    catch (error) { failed(error) }
   }
   /**
    * An Executor Session's tools: only the profile's work tools, which DSH requires to be known, and none once its ticket
